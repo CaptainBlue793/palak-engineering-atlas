@@ -2,3 +2,4 @@
 - p2-matrix-calculus.html: done — measurement callout, Jacobian cards, chain-rule order as a list, float64 gradcheck tip
 - p3-floating-point-for-deep-learning.html: done — measurement callout, format cards, softmax/variance tables, fix callouts for fp32 accumulation and loss scaling
 - p4-pytorch-modules-and-autograd.html: done — experiment callout, results tables for unregistered layers and zero_grad, container fix, eval vs no_grad warning
+- p5-datasets-and-dataloaders.html: done — experiment callout, OS worker list, bottleneck and shuffle tables, quick-test and split tips
