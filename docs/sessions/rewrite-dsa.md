@@ -1,3 +1,5 @@
 # DSA rewrite log
 
 - p1-setup-judges.html: done — split lead, flags table, lists for reasons/streams/header, stress-test tip, interview answers in paragraphs
+- p2-types-overflow.html: done — split lead and use case, choosing rule as list, ASCII ranges as list, size() fix tip, interview answers split
+- p3-control-flow-functions.html: done — split lead, house style as ordered list, loop parts/break-continue/return options/recursion examples as lists, trust tip, lambda on its own line
