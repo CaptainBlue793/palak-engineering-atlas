@@ -1,0 +1,4 @@
+# Computer Vision — readability rewrite log
+
+- p1-images-as-tensors.html: done — experiment moved to a house callout, results as a list, tips for permute/float/range check, split interview answers
+- p2-pytorch-training-loop.html: done — house callout for the CIFAR-10 set-up, optimiser cards, LR/overfit rules as tips, interview steps as a list
