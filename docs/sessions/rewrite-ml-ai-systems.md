@@ -4,3 +4,5 @@ Branch `rewrite/ml-ai-systems`. One line per chapter, following `docs/content-st
 
 - p1-python-for-ml.html: done — already clear; split leads and long paragraphs, layout rules, dict uses and tracebacks as lists, scope gotcha as a warn callout.
 - p2-numpy-pandas.html: done — split leads and dense paragraphs; dtypes, vectorised operations, axis rule and broadcasting rule as lists; interview answers in paragraphs.
+- p3-linear-algebra.html: done — split leads and dense paragraphs; L1/L2, matrix facts as lists; dot-product formula on its own line; interview answers in paragraphs.
+- p4-calculus.html: done — split leads and long paragraphs; combining rules, worked descent steps, backprop observations and vanishing/exploding cases as lists; formula on its own line.
