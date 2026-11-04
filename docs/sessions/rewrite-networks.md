@@ -1,0 +1,4 @@
+# Networks rewrite log
+
+- p1-bytes-and-encoding.html: done — split leads and dense paragraphs; tables for hex notations, UTF-8 lengths and htons/ntohl; unit-trap warn and mojibake fix callouts
+- p2-ip-arithmetic.html: done — split leads and prerequisites; mask parts and common octets as lists; block-size and ipaddress tip callouts; split Docker case and interview answers
