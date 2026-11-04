@@ -1,1 +1,2 @@
 - p1-tensors-shapes-and-broadcasting.html: done — measurement callout, results tables for strides/softmax/(N,1) bug, fix callouts
+- p2-matrix-calculus.html: done — measurement callout, Jacobian cards, chain-rule order as a list, float64 gradcheck tip
