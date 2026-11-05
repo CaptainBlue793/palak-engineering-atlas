@@ -9,3 +9,4 @@
 - 01-what-deep-learning-is.html: done — experiment callout, raw-pixel and data-size tables, probe steps as a list, boosting footnote as a warning, cost cards, tabular-first tip
 - 02-the-neuron-and-the-perceptron.html: done — experiment callout, neuron steps and XOR cycle as lists, margin explained, which-line warning, multi-class perceptron results table
 - 03-autograd-from-scratch.html: done — experiment callout, local rules and network parts as lists, = vs += and engine vs PyTorch tables, reset/visited-set h3s, in-practice tip, split model answers
+- 04-backpropagation-on-tensors.html: done — experiment callout, dW/db/dx and two check methods as lists, relative-error tip, bug explanations as list plus silent-bug warning, timing table and 3-forward-passes tip, fused-loss tip, split model answers
