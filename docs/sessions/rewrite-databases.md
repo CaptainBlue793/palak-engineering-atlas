@@ -6,3 +6,4 @@
 - p4-data-types.html: done — split lead, numbers intro, money/bigint/text/time/jsonb tip callouts, text-types list, json vs jsonb table, quiz explain clarified
 - p5-json-csv.html: done — split lead, COPY vs \copy list, three-costs and ranking lists, encoding and index-rebuild tips, arrow-operator list, gene story and interview answers split
 - p6-python-psycopg.html: done — split lead, connection/cursor list and type-mapping table, injection intro, non-parameter list, filter-in-SQL tip, transaction intro, autocommit cases list, TalkTalk story and interview answers split
+- p7-sets-relational-algebra.html: done — split lead, set/bag lists and warn callout, operator intro, join surprises list, set-operator questions list, UNION ALL tip, pushdown sides list, data-lake story and interview answers split
