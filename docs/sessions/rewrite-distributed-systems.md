@@ -11,3 +11,4 @@
 - 01-why-distributed-is-hard.html: done — split lead, ambiguous-reply tip, client guarantees and fix chain as lists, DNS-cache use case split, multi-paragraph answers
 - 02-system-models.html: done — split lead, intro sentences for timing/failure lists, link models as a list, disk-cost warn, consensus table intro, use case and answers split into paragraphs
 - 03-grpc-java.html: done — split lead and prerequisites, generated classes and handler endings as lists, request_id tip, keep-the-context warn, streaming kinds as a list with flow-control tip, status table intro, use case fixes as a list, multi-paragraph answers
+- 04-retries-idempotency.html: done — split lead and prerequisites, one-layer rule tip, jitter paragraphs split, loop details and metastable steps as lists, retry-budget mechanics as a list with fix callout, idempotency-key steps as a list, delivery tip, DynamoDB use case as numbered events, multi-paragraph answers
