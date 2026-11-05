@@ -13,3 +13,4 @@
 - 03-compute.html: done — lead split, prerequisites split, bake-slow-parts tip, target-tracking consequences as a list, three spot rules as a numbered callout, Netflix case and answers split
 - 04-storage.html: done — lead split, short rule and day-one database checks as tips, instance-store and file-storage warnings, data-loss causes and durability defences as lists, cleanup rules listed, Dropbox case and answers split
 - 05-vpc-networking.html: done — lead split, prerequisites split, three addressing rules and public-edge rule as tips, stateless-ACL warning as steps, endpoint reasons and flow-log reading as lists, Slack case and answers split
+- 06-iam.html: done — lead split, policy attachment and ceilings as lists with a never-grant warning, policy loop as steps, conditions and access-key reasons listed, IMDSv2 fix tip, Capital One path as steps, answers split
