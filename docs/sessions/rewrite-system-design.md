@@ -2,3 +2,5 @@
 
 - p1-how-computers-work.html: done — already strong; split lead, feed-request steps as a list, fsync tip callout, zones vs regions list, British spelling
 - p2-processes-concurrency.html: done — already strong; split lead, request steps as a list, process vs thread table, Little's law worked example as a list
+- p3-clients-servers-web.html: done — already strong; split lead, stateless benefits as a list, wording, British spelling
+- p4-networking-basics.html: done — split leads and long paragraphs, packet-sharing and port lists, DNS/TCP takeaways as callouts, TLS cost list, latency vs bandwidth table, interview answers as paragraphs, British spelling
