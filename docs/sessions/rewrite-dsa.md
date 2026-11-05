@@ -7,3 +7,4 @@
 - p5-stl-toolbox.html: done — split lead and pair/map intros, hash uses as list, m[key] trap split, map fallback tip, duplicate link fixed, interview answers split
 - p6-memory-pointers.html: done — split lead, stack/heap example as list, depth estimate list + explicit-stack tip, null-pointer warn, memory formula on its own line, struct/class paragraphs split, interview answers split
 - p7-school-math.html: done — split lead, log table, sums as h3s with formulas on their own lines, floor/ceiling rules as list, modulo uses list + negative-trap warn, reduce-every-step tip, divisor/GCD/nCr paragraphs split, interview answers split
+- p8-input-size-practice.html: done — split lead and step-counting intro, Big-O classes as list, budget paragraph split, forwards/backwards as list + constraints tip, practice mistakes as list, spaced-repetition tools as list, interview answers split
