@@ -4,3 +4,4 @@
 - p2-ip-arithmetic.html: done — split leads and prerequisites; mask parts and common octets as lists; block-size and ipaddress tip callouts; split Docker case and interview answers
 - p3-clients-servers-ports.html: done — client/server cards, 5-tuple and ss-reading lists, well-known port table, socket-kind lists, split case study and interview answers
 - p4-network-cli-tools.html: done — split lead and prerequisites; ping reading as list with a what-ping-cannot-prove warn; dig status table; curl markers and flags as lists, -k warn; ip/ss list; split case study and interview answers
+- p5-python-sockets.html: done — split lead; four server calls as ol; recv/sendall pitfalls as list; framing-bug warn; blocking calls and server designs as lists; UDP timeout tip; split case study and interview answers
