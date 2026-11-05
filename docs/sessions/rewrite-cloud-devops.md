@@ -5,3 +5,4 @@
 - p3-git-workflows.html: done — lead split, commit/SHA paragraphs split, rebase rule and SHA pinning as callouts, protection and semver lists
 - p4-yaml-json.html: done — lead split, merge-key and quoting rules as callouts, parser, CLI and jq-filter lists, Norway case and answers split
 - p5-networking-for-ops.html: done — lead split, bind-address, TTL and certificate-renewal rules as callouts, certificate checks as a list, timings and answers split
+- p6-systemd-services.html: done — lead split, five duties and stop stages as lists, three gotchas as a warn callout, policy choice and secrets as callouts, Redis case and answers split
