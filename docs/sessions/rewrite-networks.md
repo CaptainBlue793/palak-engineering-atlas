@@ -10,3 +10,4 @@
 - p8-latency-bandwidth.html: done — split lead and prerequisites; 1 ms per 200 km tip; pipe analogy and HTTPS round trips as lists; throughput limits list and BDP worked-example proof callout; case-study arithmetic as list; split interview answers
 - 01-osi-vs-tcp-ip.html: done — split lead; OSI vs TCP/IP history as a table; layers 5-6 as list with an interview tip; highest-header rule as list; dirty-optic triage as per-layer list; split interview answers
 - 02-ethernet-switches.html: done — split lead; frame fields and MAC parts as lists; aging/flooding split; broadcast domain list and new h3 for loops and STP; patch-cable case lessons as list; split interview answers
+- 03-arp.html: done — split lead and packet contents; neighbour-cache states as a table; off-subnet steps as ol with ARP-the-next-hop tip; spoofing as list with defences fix callout; split VPC case and interview answers
