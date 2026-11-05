@@ -12,3 +12,4 @@
 - 02-filtering-sorting.html: done — split lead, BETWEEN trap list and half-open tip, LIKE/sargable paragraphs split, bare-column tip, FETCH list, OFFSET problems list, Slack story and interview answers split
 - 03-joins.html: done — split lead, alias/USING/NATURAL list, outer-join kinds list, ON-vs-WHERE rule tip, fan-out trap list, semi/anti-join list and NOT IN warn, dashboard story and interview answers split
 - 04-group-by-aggregates.html: done — split lead, NULL-rules list, AVG NULL-meaning tip, three-fixes list, WHERE/HAVING split, GROUP BY 1 list, CUBE split, HyperLogLog story and interview answers split
+- 05-subqueries-ctes.html: done — split lead, scalar row-count list, rewrite-vs-SubPlan list and join tip, derived/LATERAL split, CTE version list, anchor/recursive list, cycle-guard list and UNION warn, GitLab story and interview answers split
