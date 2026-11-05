@@ -10,3 +10,4 @@
 - p8-http-apis-curl.html: done — lead split, safe/idempotent promises with a POST-timeout warning, 4xx-vs-5xx as a list and tip, four curl habits as a numbered callout, use case and answers split
 - 01-devops-and-sre.html: done — lead split, two departments and release vicious circle as lists, tools tip, DORA cautions and lead-time caveat as warn callouts, interview habits as a tip, Knight Capital case and answers split
 - 02-cloud-fundamentals.html: done — lead split, NIST properties, breach causes and three compute prices as lists, zone-name and durability warnings, rent-highest-level and bill-shape tips, OVH case and answers split
+- 03-compute.html: done — lead split, prerequisites split, bake-slow-parts tip, target-tracking consequences as a list, three spot rules as a numbered callout, Netflix case and answers split
