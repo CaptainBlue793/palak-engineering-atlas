@@ -4,3 +4,4 @@
 - p2-numpy.html: done — list vs array as list, timing comparison table, tip callouts for dtype, views/copies and vectorised conditionals; use case as steps
 - p3-pandas.html: done — loc/iloc table, split-apply-combine as steps, fix callouts for chained assignment and validate, use case and interview answers split
 - p4-linear-algebra.html: done — vector/norm and similarity ideas as lists, rank explained with a near-copies warn callout, least squares as numbered steps, use case and interview answers split
+- p5-calculus.html: done — leads shortened, slope signs and step-size failure modes as lists, proof callout for steepest descent, chain as steps, use case and interview answers split
