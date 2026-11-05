@@ -2,3 +2,5 @@
 
 - p1-python-for-agents.html: done — experiment box, schema/concurrency/subprocess/context tables, tip callouts, interview answers split
 - p2-chat-messages-and-roles.html: done — experiment box, roles list, transcript-shape and parallel-result tables, template list and cards, token table
+- p5-calculus.html: done — leads shortened, slope signs and step-size failure modes as lists, proof callout for steepest descent, chain as steps, use case and interview answers split
+- p3-json-and-json-schema.html: done — experiment box, JSON types list and parser table, schema rules list, types-only vs full results table, validation tip, Pydantic warn callout, usecase and interview answers split
