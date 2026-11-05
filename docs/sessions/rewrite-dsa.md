@@ -5,3 +5,4 @@
 - p3-control-flow-functions.html: done — split lead, house style as ordered list, loop parts/break-continue/return options/recursion examples as lists, trust tip, lambda on its own line
 - p4-arrays-strings-vectors.html: done — split lead, address formula on its own line, weaknesses and array kinds as lists, reallocation warn, s=s+c callout split, dry-run tip, interview answers in paragraphs
 - p5-stl-toolbox.html: done — split lead and pair/map intros, hash uses as list, m[key] trap split, map fallback tip, duplicate link fixed, interview answers split
+- p6-memory-pointers.html: done — split lead, stack/heap example as list, depth estimate list + explicit-stack tip, null-pointer warn, memory formula on its own line, struct/class paragraphs split, interview answers split
