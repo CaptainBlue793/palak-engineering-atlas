@@ -7,3 +7,4 @@
 - p4-tokens-and-cost.html: done — experiment box, token examples list, prefill/cache table, per-step logging tip, two-changes table and stable-first rule, simulator setup list, usecase and interview answers split
 - p5-http-apis-and-errors.html: done — experiment box, status-code table, timeout and retry tips, rate-limit and idempotency results tables, key-the-operation fix, simulator endpoint list, usecase and interview answers split
 - p6-processes-and-isolation.html: done — experiment box, default-rights list, path-check and environment tables, tool-check warning, resource-limit table, container parts list, usecase and interview answers split
+- p7-state-machines-and-loops.html: done — experiment box, three exits list, free loop vs state machine table and code-rule tip, checkpoint table and resume warning, replay caveats list, simulator setup list, usecase and interview answers split
