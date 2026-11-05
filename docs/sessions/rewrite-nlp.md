@@ -6,3 +6,4 @@
 - p4-counting-and-probability.html: done — experiment callout, token/type list, Zipf coverage table, next-word table, underflow list, log-space fix callout, entropy definitions list
 - p5-sparse-vectors-and-similarity.html: done — experiment callout, bag-of-words/TF-IDF list, dot-vs-cosine list and tip, CSR pros/cons list, neighbour search split into h3s, float64 trap callout
 - p6-linear-classifiers.html: done — experiment callout, logistic-regression steps list, softmax list, cross-entropy loss table, regularisation split into h3s with rule callout, weight findings and AG News features as lists, calibration list
+- p7-metrics-for-nlp.html: done — experiment callout, P/R/F1 list, threshold table and tip, averaging list, bootstrap h3 with paired-bootstrap fix, NER error list and gold-label warn, kappa table, split use case and model answers
