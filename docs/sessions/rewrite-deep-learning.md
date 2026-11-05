@@ -11,3 +11,4 @@
 - 03-autograd-from-scratch.html: done — experiment callout, local rules and network parts as lists, = vs += and engine vs PyTorch tables, reset/visited-set h3s, in-practice tip, split model answers
 - 04-backpropagation-on-tensors.html: done — experiment callout, dW/db/dx and two check methods as lists, relative-error tip, bug explanations as list plus silent-bug warning, timing table and 3-forward-passes tip, fused-loss tip, split model answers
 - 05-multilayer-perceptrons.html: done — experiment callout, hinge picture and sawtooth construction as lists, theorem-limits warning, representable-vs-learnable h3, spirals results table, central-tension and width-first tips, split model answers
+- 06-activation-functions.html: done — experiment callout, saturation and ordering surprises as lists, dead-unit results table and learning-rate fix callout, GELU/SiLU uses as list, two-layer tip, split model answers
