@@ -12,3 +12,4 @@
 - 02-cloud-fundamentals.html: done — lead split, NIST properties, breach causes and three compute prices as lists, zone-name and durability warnings, rent-highest-level and bill-shape tips, OVH case and answers split
 - 03-compute.html: done — lead split, prerequisites split, bake-slow-parts tip, target-tracking consequences as a list, three spot rules as a numbered callout, Netflix case and answers split
 - 04-storage.html: done — lead split, short rule and day-one database checks as tips, instance-store and file-storage warnings, data-loss causes and durability defences as lists, cleanup rules listed, Dropbox case and answers split
+- 05-vpc-networking.html: done — lead split, prerequisites split, three addressing rules and public-edge rule as tips, stateless-ACL warning as steps, endpoint reasons and flow-log reading as lists, Slack case and answers split
