@@ -5,3 +5,4 @@
 - p3-clients-servers-ports.html: done — client/server cards, 5-tuple and ss-reading lists, well-known port table, socket-kind lists, split case study and interview answers
 - p4-network-cli-tools.html: done — split lead and prerequisites; ping reading as list with a what-ping-cannot-prove warn; dig status table; curl markers and flags as lists, -k warn; ip/ss list; split case study and interview answers
 - p5-python-sockets.html: done — split lead; four server calls as ol; recv/sendall pitfalls as list; framing-bug warn; blocking calls and server designs as lists; UDP timeout tip; split case study and interview answers
+- p6-wireshark-basics.html: done — split lead and prerequisites; tcpdump flags as list and flag-letter table; capture-broad tip; three panes as ol with reading-habits tip; simulator fields as list; case study as steps; split interview answers
