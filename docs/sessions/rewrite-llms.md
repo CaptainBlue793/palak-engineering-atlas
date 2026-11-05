@@ -10,3 +10,4 @@
 - p8-hugging-face-and-model-files.html: done — experiment callout, model-card and safetensors parts as lists, tables for repo sizes, load timings, EOS tokens and the pickle canary, revision/licence/pickle h3s, fix callouts, interview answers split
 - 01-what-an-llm-is.html: done — experiment callout, first-token table, side-effects warn, greedy/KV and stopping as lists, base vs chat as a list, how-to-read list and h3s, template tip, interview answers split
 - 02-tokenisation-bpe.html: done — experiment callout, characters-vs-words table, merge loop as ordered steps, merge/encoding/pre-tokenisation h3s, hello-ids and training-mix tables, vocab-size findings as lists, surprises list, interview answers split
+- 03-embeddings.html: done — experiment callout, lookup timing table, neighbours/baseline/analogy h3s with baseline table and analogy warn, tying pros and cons list, row-rounding proof callout, added and undertrained token h3s, interview answers split
