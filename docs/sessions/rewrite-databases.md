@@ -10,3 +10,4 @@
 - p8-data-size-math.html: done — split lead, varlena and index-entry lists, estimate warn, column-order list and tip, GitLab story and interview answers split, quiz explains clarified
 - 01-relational-model.html: done — split lead, navigational-designs and gain/give-up lists, planner tip, System R story split, schema/instance table, schema-namespace warn, interview answers split
 - 02-filtering-sorting.html: done — split lead, BETWEEN trap list and half-open tip, LIKE/sargable paragraphs split, bare-column tip, FETCH list, OFFSET problems list, Slack story and interview answers split
+- 03-joins.html: done — split lead, alias/USING/NATURAL list, outer-join kinds list, ON-vs-WHERE rule tip, fan-out trap list, semi/anti-join list and NOT IN warn, dashboard story and interview answers split
