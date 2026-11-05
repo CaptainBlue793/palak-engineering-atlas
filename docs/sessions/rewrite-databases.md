@@ -14,3 +14,4 @@
 - 04-group-by-aggregates.html: done — split lead, NULL-rules list, AVG NULL-meaning tip, three-fixes list, WHERE/HAVING split, GROUP BY 1 list, CUBE split, HyperLogLog story and interview answers split
 - 05-subqueries-ctes.html: done — split lead, scalar row-count list, rewrite-vs-SubPlan list and join tip, derived/LATERAL split, CTE version list, anchor/recursive list, cycle-guard list and UNION warn, GitLab story and interview answers split
 - 06-window-functions.html: done — split lead, tie-breaker tip, top-N split, default-frame list, last_value warn, LAG split and missing-days tip, CDC story and interview answers split
+- 07-normalization.html: done — split lead, anomaly defined and common-cause tip, rule/coincidence list, superkey and determinant explained, Kent summary tip, BCNF price warn, dependency-test tip and examples list, denormalising examples and ranked options list, report story and interview answers split
