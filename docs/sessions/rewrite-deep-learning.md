@@ -6,3 +6,4 @@
 - p6-likelihood-and-losses.html: done — experiment callout, MSE/MAE cards, noise and SGD-vs-Adam tables, starting-loss tip, entropy terms as a list
 - p7-the-gpu-for-deep-learning.html: done — measurement callout, CPU/GPU cards, copy and precision tables, hidden-sync list, timing and TF32 tips
 - p8-experiments-seeds-and-curves.html: done — experiment callout, randomness sources and logging set as lists, determinism and coin-toss results, seed rule and test-set rule callouts
+- 01-what-deep-learning-is.html: done — experiment callout, raw-pixel and data-size tables, probe steps as a list, boosting footnote as a warning, cost cards, tabular-first tip
