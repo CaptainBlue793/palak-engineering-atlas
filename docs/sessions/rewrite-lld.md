@@ -17,3 +17,4 @@
 - 07-class-contracts.html: done — split lead, contract parts and caller guarantees as lists, check-once rule callout, CQS kinds and atomic exceptions as lists + rule-of-thumb tip, Date trap split, split model answers
 - 08-dependency-injection.html: done — split lead, hidden dependencies and constructor benefits as lists, interview tip, fake examples as list, weaker alternatives as h3s with lists and split-the-class fix, midnight bug test as steps, split model answers
 - 09-singleton.html: done — split lead, singleton parts and lazy race as lists, eager-is-lazy-enough tip, DCL reordering warn callout, split singleton-scope paragraph and use case, split model answers, British spelling
+- 10-factories.html: done — split lead, naming conventions as list, Supplier-vs-instance and when-to-use tips, cloud families as table, JDBC driver lookup as steps, use case and model answers split
