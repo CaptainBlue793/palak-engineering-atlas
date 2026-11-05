@@ -7,3 +7,4 @@
 - p5-http-rest-json.html: done — split lead, URL anatomy and 502/504 as lists, idempotency-key fix callout, retry rule as a list, REST alternatives and JSON habits as lists, interview answers as paragraphs
 - p6-databases-sql.html: done — split lead and long paragraphs, design-question and schema lists, CRUD mapping table, index and start-relational tips as callouts, interview answers as paragraphs, stray space fixed
 - p7-big-o-data-structures.html: done — split lead and growth intro, two-translations tip callout, hash lookup and binary search as steps, B-tree worked example as a proof callout, log and Redis uses as lists, interview answers as paragraphs
+- p8-estimation-design-questions.html: done — split lead and why-estimate paragraph, mental maths as steps, peak-planning tip callout, read/write and server capacities as lists, latency lessons as a list, interview answers as paragraphs, British spelling
