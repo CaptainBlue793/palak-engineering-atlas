@@ -5,3 +5,4 @@
 - p3-curl-and-http-tools.html: done — flag, -v line and HTTPie syntax tables, warn/tip callouts, redirect and saving lists, answers split
 - p4-json-and-schemas.html: done — JSON types table, NaN/duplicate-key list, money options, date pitfalls list, null vs missing table, serialisation methods table, fix callouts, use case and answers split
 - p5-sql-for-app-developers.html: done — leads split, measurement callout, CRUD table and habits list, N+1 and injection results as tables, composite-index table and rule, placeholder table, plan checklist, use case and answers split
+- p6-config-and-environments.html: done — leads split, experiment callout, twelve-factor and string-env warning, validation rules list, simulator inputs list, secrets tip and delivery list, environments list and tip, use case and answers split
