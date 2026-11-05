@@ -9,3 +9,4 @@
 - p7-reading-papers.html: done — split lead and prerequisites, five Cs as a list, safety/liveness split with tip, claim kinds as a table, proof invariants as a list with method tip, observeTerm warn, multi-paragraph use case and answers
 - p8-building-blocks-recap.html: done — split lead, stateless/stateful cards with tip, dual-write failures as a list, course comparison table, GitHub use case split with a list of involved blocks, multi-paragraph answers
 - 01-why-distributed-is-hard.html: done — split lead, ambiguous-reply tip, client guarantees and fix chain as lists, DNS-cache use case split, multi-paragraph answers
+- 02-system-models.html: done — split lead, intro sentences for timing/failure lists, link models as a list, disk-cost warn, consensus table intro, use case and answers split into paragraphs
