@@ -6,3 +6,4 @@
 - p3-json-and-json-schema.html: done — experiment box, JSON types list and parser table, schema rules list, types-only vs full results table, validation tip, Pydantic warn callout, usecase and interview answers split
 - p4-tokens-and-cost.html: done — experiment box, token examples list, prefill/cache table, per-step logging tip, two-changes table and stable-first rule, simulator setup list, usecase and interview answers split
 - p5-http-apis-and-errors.html: done — experiment box, status-code table, timeout and retry tips, rate-limit and idempotency results tables, key-the-operation fix, simulator endpoint list, usecase and interview answers split
+- p6-processes-and-isolation.html: done — experiment box, default-rights list, path-check and environment tables, tool-check warning, resource-limit table, container parts list, usecase and interview answers split
