@@ -8,3 +8,4 @@
 - p8-experiments-seeds-and-curves.html: done — experiment callout, randomness sources and logging set as lists, determinism and coin-toss results, seed rule and test-set rule callouts
 - 01-what-deep-learning-is.html: done — experiment callout, raw-pixel and data-size tables, probe steps as a list, boosting footnote as a warning, cost cards, tabular-first tip
 - 02-the-neuron-and-the-perceptron.html: done — experiment callout, neuron steps and XOR cycle as lists, margin explained, which-line warning, multi-class perceptron results table
+- 03-autograd-from-scratch.html: done — experiment callout, local rules and network parts as lists, = vs += and engine vs PyTorch tables, reset/visited-set h3s, in-practice tip, split model answers
