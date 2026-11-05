@@ -10,3 +10,4 @@
 - p8-reading-uml.html: done — split lead, two diagram types and class compartments as lists, precision and class-box tips, mark placement and multiplicity mapping as lists, composition vs aggregation examples listed, follow-ups as list, split model answers
 - 01-lld-interview.html: done — split lead and round-mixup paragraph, timeline dependencies and follow-up examples as lists, no-correct-design and stub-the-rest callouts, split scope-cut use case and model answers
 - 02-requirements-to-classes.html: done — split lead, question examples and noun/verb trick as lists, batch-defaults tip, actors-aren't-classes list, check-then-save race as steps, split model answers
+- 03-solid-srp-ocp.html: done — split lead and SRP definition into a list, split-check and choose-what-to-close callouts, switch violation as list, in-practice callout, Logback steps as list, split model answers
