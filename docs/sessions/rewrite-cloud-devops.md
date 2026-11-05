@@ -2,3 +2,5 @@
 
 - p1-linux-command-line.html: done — lead split, command lists, pipeline steps, sudo pitfalls and install rules as callouts, answers split
 - p2-bash-scripting.html: done — lead split, quoting rule and set -e exceptions as callouts, test and exit-code lists, Steam case and answers split
+- p3-git-workflows.html: done — lead split, commit/SHA paragraphs split, rebase rule and SHA pinning as callouts, protection and semver lists
+- p4-yaml-json.html: done — lead split, merge-key and quoting rules as callouts, parser, CLI and jq-filter lists, Norway case and answers split
