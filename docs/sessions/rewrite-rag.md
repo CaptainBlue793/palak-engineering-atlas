@@ -4,3 +4,4 @@
 - p2-talking-to-an-llm.html: done — added experiment box, role and sampling tables, tip callouts for done_reason and JSON; split use case and answers
 - p3-tokens-and-context.html: done — experiment box, tokeniser/window/latency tables, tip callouts for counting, budgeting and truncation; split use case and answers
 - p4-vectors-and-similarity.html: done — experiment box, split leads and sections into lists, loop-vs-matrix table, normalise tip and warn callouts; split answers
+- p5-embeddings-in-practice.html: done — experiment box, prefix/storage/remedy tables, batching split into lists with tip callout; split use case and answers
