@@ -4,3 +4,4 @@
 - p2-autograd-and-training-loops.html: done — experiment callout for the latency problem, tables for learning rates, zero_grad, overfit test and memory; fix callouts
 - p3-neural-network-building-blocks.html: done — experiment callout, softmax failure/fix split into h3s, tables for stable softmax, per-token loss and LayerNorm vs RMSNorm; interview answers in paragraphs
 - p4-probability-for-language-models.html: done — shorter leads, entropy h3, tables for sampling and underflow, perplexity readings as a list, log-space and fast-training tips, interview answers in paragraphs
+- p5-text-bytes-and-unicode.html: done — tokeniser setup callout, length units and UTF-8 byte roles as lists, tables for NFC/NFKC and spaces vs tabs, fix callouts for streaming and filters
