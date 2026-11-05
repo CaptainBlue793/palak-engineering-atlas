@@ -9,3 +9,4 @@
 - p6-processes-and-isolation.html: done — experiment box, default-rights list, path-check and environment tables, tool-check warning, resource-limit table, container parts list, usecase and interview answers split
 - p7-state-machines-and-loops.html: done — experiment box, three exits list, free loop vs state machine table and code-rule tip, checkpoint table and resume warning, replay caveats list, simulator setup list, usecase and interview answers split
 - p8-measuring-random-systems.html: done — experiment box, run/task variation list and draw table, success-rate checklist and label tip, interval table and independence warning, per-task trade table, seed rule, usecase and interview answers split
+- 01-what-an-agent-is.html: done — experiment box, loop as steps, lookup results table and write-it-down rule, investigation list, prompt-sentence warning, failure list and what-agents-don't-supply tip, simulator setup list, usecase and interview answers split
