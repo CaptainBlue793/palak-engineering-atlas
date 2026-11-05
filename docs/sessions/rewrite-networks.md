@@ -14,3 +14,4 @@
 - 04-ip-subnetting.html: done — split lead; classes and CIDR benefits as lists; /31 and /32 as list with AWS-reserved warn; block-size tip; aggregation conditions as list; split EKS case and interview answers
 - 05-routing-tables.html: done — split lead and prerequisites; entry kinds and proto values as lists; LPM examples list; per-hop steps as ol with asymmetric-reply warn; static vs dynamic as list; summary-loop case as steps; split interview answers
 - 06-icmp-traceroute.html: done — split lead, prerequisites and ICMP intro; router ICMP rules as list with rate-limit tip; don't-block-ICMP warn; traceroute steps as ol; probe types as list; reading rule tip; split mtr case and interview answers
+- 07-udp.html: done — split lead and prerequisites; header fields and app add-ons as lists; late-equals-lost split into concept and TCP effect; panel colours as list; conntrack case as steps and fixes; interview answers as lists
