@@ -18,3 +18,4 @@
 - 08-classification-metrics.html: done — leads shortened, precision/recall questions and FPR-vs-precision as lists, rare-positives tip callout, things-to-try sentences split, use case and interview answers split
 - 09-regression-metrics.html: done — leads tidied, MAE/RMSE gap as list with error-shape tip, MAPE problems as list with WAPE/scaled-error fix callout, R² scale list and warn callout, baselines as list with segments tip, use case and interview answers split
 - 10-knn.html: done — leads shortened, prediction steps as list, scaling example as list with standardise fix callout, k effects as list with choosing-k tip, curse-of-dimensionality effects and index options as lists, use case and interview answers split
+- 11-bias-variance.html: done — leads shortened, bias and variance as list, decomposition paragraph split, validation/learning curves as h3s with pick-the-minimum tip and learning-curve shapes as list, use case causes as list, interview answers split
