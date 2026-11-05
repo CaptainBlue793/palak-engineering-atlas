@@ -7,3 +7,4 @@
 - p5-json-csv.html: done — split lead, COPY vs \copy list, three-costs and ranking lists, encoding and index-rebuild tips, arrow-operator list, gene story and interview answers split
 - p6-python-psycopg.html: done — split lead, connection/cursor list and type-mapping table, injection intro, non-parameter list, filter-in-SQL tip, transaction intro, autocommit cases list, TalkTalk story and interview answers split
 - p7-sets-relational-algebra.html: done — split lead, set/bag lists and warn callout, operator intro, join surprises list, set-operator questions list, UNION ALL tip, pushdown sides list, data-lake story and interview answers split
+- p8-data-size-math.html: done — split lead, varlena and index-entry lists, estimate warn, column-order list and tip, GitLab story and interview answers split, quiz explains clarified
