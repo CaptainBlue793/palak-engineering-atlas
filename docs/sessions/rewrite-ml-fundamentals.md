@@ -16,3 +16,4 @@
 - 06-loss-functions.html: done — leads shortened, minimising constants as list with business-question tip, newsvendor proof callout, log-loss properties nested, loss-vs-metric list and warn callout, use case and interview answers split
 - 07-logistic-regression.html: done — leads shortened, fitting facts and listing details as lists, accuracy warn callout, odds-ratio examples as list, threshold and regularisation fix callouts, separation symptoms as list, use case and interview answers split
 - 08-classification-metrics.html: done — leads shortened, precision/recall questions and FPR-vs-precision as lists, rare-positives tip callout, things-to-try sentences split, use case and interview answers split
+- 09-regression-metrics.html: done — leads tidied, MAE/RMSE gap as list with error-shape tip, MAPE problems as list with WAPE/scaled-error fix callout, R² scale list and warn callout, baselines as list with segments tip, use case and interview answers split
