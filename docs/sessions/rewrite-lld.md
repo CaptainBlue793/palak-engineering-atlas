@@ -7,3 +7,4 @@
 - p5-composition.html: done — split lead, subclass explosion as feature list + class-count proof callout, self problem and permanent-inheritance warn callouts, substitution test as list, java.io wrappers as list, split model answers
 - p6-value-objects.html: done — split lead and entity/value definitions, equals contract and HashMap store/lookup as lists, values/shallow-record/ordinal callouts, immutability benefits and String reasons as lists, split model answers
 - p7-exceptions.html: done — split lead, Throwable branches as list, unchecked-default tip, try-with-resources rules as list + finally warn, leak outage as steps, Optional-only-for-returns warn, split model answers
+- p8-reading-uml.html: done — split lead, two diagram types and class compartments as lists, precision and class-box tips, mark placement and multiplicity mapping as lists, composition vs aggregation examples listed, follow-ups as list, split model answers
