@@ -13,3 +13,4 @@
 - 03-arp.html: done — split lead and packet contents; neighbour-cache states as a table; off-subnet steps as ol with ARP-the-next-hop tip; spoofing as list with defences fix callout; split VPC case and interview answers
 - 04-ip-subnetting.html: done — split lead; classes and CIDR benefits as lists; /31 and /32 as list with AWS-reserved warn; block-size tip; aggregation conditions as list; split EKS case and interview answers
 - 05-routing-tables.html: done — split lead and prerequisites; entry kinds and proto values as lists; LPM examples list; per-hop steps as ol with asymmetric-reply warn; static vs dynamic as list; summary-loop case as steps; split interview answers
+- 06-icmp-traceroute.html: done — split lead, prerequisites and ICMP intro; router ICMP rules as list with rate-limit tip; don't-block-ICMP warn; traceroute steps as ol; probe types as list; reading rule tip; split mtr case and interview answers
