@@ -15,3 +15,4 @@
 - 05-embedding-models.html: done — experiment box, benchmark weaknesses and prefixes as lists, model-size table, shortlist rule tip and prefix warn, domain-fit split as list with fix callout; split use case and answers
 - 06-exact-vector-search.html: done — experiment box, brute-force steps and batching as lists with in-practice tip, flat-index features as list, scaling rule tip; split use case and answers
 - 07-hnsw.html: done — experiment box, greedy walk and layer descent as ordered lists, M/ef_construction as list with build-time warn, ef_search rule tip, recall needs and costs as lists; split use case and answers
+- 08-ivf-and-quantisation.html: done — experiment box, IVF and PQ as ordered steps, nlist tip and queries-are-not-documents warn, scalar/binary as list with rescore fix callout, memory estimate as steps; split use case and answers
