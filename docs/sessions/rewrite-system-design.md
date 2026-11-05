@@ -4,3 +4,4 @@
 - p2-processes-concurrency.html: done — already strong; split lead, request steps as a list, process vs thread table, Little's law worked example as a list
 - p3-clients-servers-web.html: done — already strong; split lead, stateless benefits as a list, wording, British spelling
 - p4-networking-basics.html: done — split leads and long paragraphs, packet-sharing and port lists, DNS/TCP takeaways as callouts, TLS cost list, latency vs bandwidth table, interview answers as paragraphs, British spelling
+- p5-http-rest-json.html: done — split lead, URL anatomy and 502/504 as lists, idempotency-key fix callout, retry rule as a list, REST alternatives and JSON habits as lists, interview answers as paragraphs
