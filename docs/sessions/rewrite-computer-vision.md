@@ -5,3 +5,4 @@
 - p3-colour-gamma-and-formats.html: done — house callout for the Imagenette/ResNet-50 test, JPEG steps as a list, PSNR explained, surprises as h3s, gamma/JPEG/EXIF rules as tips, split interview answers
 - p5-networking-for-ops.html: done — lead split, bind-address, TTL and certificate-renewal rules as callouts, certificate checks as a list, timings and answers split
 - p4-geometry-and-transforms.html: done — coordinate conventions and pixel-centre models as lists, align_corners/resize rules as tips, homography unknowns as a list, interpolation options listed, split use case and interview answers
+- p5-classical-filtering.html: done — filtering steps as a list, weight-sum and border modes as lists, denoise results as a table, flip warning and noise rule as callouts, Canny pipeline listed, split interview answers
