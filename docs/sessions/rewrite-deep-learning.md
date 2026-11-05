@@ -13,3 +13,4 @@
 - 05-multilayer-perceptrons.html: done — experiment callout, hinge picture and sawtooth construction as lists, theorem-limits warning, representable-vs-learnable h3, spirals results table, central-tension and width-first tips, split model answers
 - 06-activation-functions.html: done — experiment callout, saturation and ordering surprises as lists, dead-unit results table and learning-rate fix callout, GELU/SiLU uses as list, two-layer tip, split model answers
 - 07-losses-for-neural-networks.html: done — experiment callout, loss forms and competing losses as lists, multi-label/BCE tip, smoothing warning, AP-before-reweighting fix, regression pulls as list and MSE-vs-Huber tip, split model answers
+- 08-sgd-and-mini-batches.html: done — experiment callout, cost/noise and per-epoch/per-second as lists, batch-size tip, learning-rate practices and stability regimes as lists, ravine table, split model answers
