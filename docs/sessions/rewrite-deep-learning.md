@@ -3,3 +3,5 @@
 - p3-floating-point-for-deep-learning.html: done — measurement callout, format cards, softmax/variance tables, fix callouts for fp32 accumulation and loss scaling
 - p4-pytorch-modules-and-autograd.html: done — experiment callout, results tables for unregistered layers and zero_grad, container fix, eval vs no_grad warning
 - p5-datasets-and-dataloaders.html: done — experiment callout, OS worker list, bottleneck and shuffle tables, quick-test and split tips
+- p6-likelihood-and-losses.html: done — experiment callout, MSE/MAE cards, noise and SGD-vs-Adam tables, starting-loss tip, entropy terms as a list
+- p7-the-gpu-for-deep-learning.html: done — measurement callout, CPU/GPU cards, copy and precision tables, hidden-sync list, timing and TF32 tips
