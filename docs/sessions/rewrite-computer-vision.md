@@ -3,3 +3,5 @@
 - p1-images-as-tensors.html: done — experiment moved to a house callout, results as a list, tips for permute/float/range check, split interview answers
 - p2-pytorch-training-loop.html: done — house callout for the CIFAR-10 set-up, optimiser cards, LR/overfit rules as tips, interview steps as a list
 - p3-colour-gamma-and-formats.html: done — house callout for the Imagenette/ResNet-50 test, JPEG steps as a list, PSNR explained, surprises as h3s, gamma/JPEG/EXIF rules as tips, split interview answers
+- p5-networking-for-ops.html: done — lead split, bind-address, TTL and certificate-renewal rules as callouts, certificate checks as a list, timings and answers split
+- p4-geometry-and-transforms.html: done — coordinate conventions and pixel-centre models as lists, align_corners/resize rules as tips, homography unknowns as a list, interpolation options listed, split use case and interview answers
