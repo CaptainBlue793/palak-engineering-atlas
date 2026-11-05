@@ -12,3 +12,4 @@
 - 02-ethernet-switches.html: done — split lead; frame fields and MAC parts as lists; aging/flooding split; broadcast domain list and new h3 for loops and STP; patch-cable case lessons as list; split interview answers
 - 03-arp.html: done — split lead and packet contents; neighbour-cache states as a table; off-subnet steps as ol with ARP-the-next-hop tip; spoofing as list with defences fix callout; split VPC case and interview answers
 - 04-ip-subnetting.html: done — split lead; classes and CIDR benefits as lists; /31 and /32 as list with AWS-reserved warn; block-size tip; aggregation conditions as list; split EKS case and interview answers
+- 05-routing-tables.html: done — split lead and prerequisites; entry kinds and proto values as lists; LPM examples list; per-hop steps as ol with asymmetric-reply warn; static vs dynamic as list; summary-loop case as steps; split interview answers
