@@ -8,3 +8,4 @@
 - p6-systemd-services.html: done — lead split, five duties and stop stages as lists, three gotchas as a warn callout, policy choice and secrets as callouts, Redis case and answers split
 - p7-ssh-keys.html: done — lead split, key-pair halves and host-key causes as lists, agent and verify-first rules as callouts, safe sshd procedure as steps, use case and answers split
 - p8-http-apis-curl.html: done — lead split, safe/idempotent promises with a POST-timeout warning, 4xx-vs-5xx as a list and tip, four curl habits as a numbered callout, use case and answers split
+- 01-devops-and-sre.html: done — lead split, two departments and release vicious circle as lists, tools tip, DORA cautions and lead-time caveat as warn callouts, interview habits as a tip, Knight Capital case and answers split
