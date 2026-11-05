@@ -14,3 +14,4 @@
 - 04-linear-regression.html: done — leads shortened, model and squaring effects as lists, outlier warn and collinearity fix callouts, coefficient cautions and residual patterns as lists, use case and interview answers split
 - 05-gradient-descent.html: done — leads shortened, update steps and batch terms as lists, step-limit proof callout, scaling fix and early-stopping tip callouts, stopping rules as list, use case and interview answers split
 - 06-loss-functions.html: done — leads shortened, minimising constants as list with business-question tip, newsvendor proof callout, log-loss properties nested, loss-vs-metric list and warn callout, use case and interview answers split
+- 07-logistic-regression.html: done — leads shortened, fitting facts and listing details as lists, accuracy warn callout, odds-ratio examples as list, threshold and regularisation fix callouts, separation symptoms as list, use case and interview answers split
