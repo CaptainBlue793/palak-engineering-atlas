@@ -7,3 +7,4 @@
 - p5-embeddings-in-practice.html: done — experiment box, prefix/storage/remedy tables, batching split into lists with tip callout; split use case and answers
 - p6-text-processing.html: done — experiment box, NFC/NFKC table, cleaning steps as ordered list, warn/tip callouts for lowercasing, sentence splitting, regex and language detection; split answers
 - p7-keyword-search-basics.html: done — experiment box, postings examples as list, tokeniser trade-off table, TF/IDF/TF-IDF as ordered steps, rankings as list; split use case and answers
+- p8-ranking-metrics.html: done — experiment box, label kinds and sources as lists, warn callouts for incomplete labels and the precision@k cap, nDCG as steps; split use case and answers
