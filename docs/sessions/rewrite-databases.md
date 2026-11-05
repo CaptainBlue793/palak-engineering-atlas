@@ -2,3 +2,5 @@
 
 - p1-tables-and-keys.html: done — split lead, key-test and key-choice tip callouts, lists for natural/surrogate and SSN story, fixed "an unique"
 - p2-first-select.html: done — split lead, four-details and evaluation-order lists, NULL-sorting tip, NOT IN story and interview answers split
+- p3-disks-and-files.html: done — split lead, block-size and two-lessons lists, index-fraction and cold/warm tip callouts, SSD story and interview answers split
+- p4-data-types.html: done — split lead, numbers intro, money/bigint/text/time/jsonb tip callouts, text-types list, json vs jsonb table, quiz explain clarified
