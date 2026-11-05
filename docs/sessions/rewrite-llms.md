@@ -6,3 +6,4 @@
 - p4-probability-for-language-models.html: done — shorter leads, entropy h3, tables for sampling and underflow, perplexity readings as a list, log-space and fast-training tips, interview answers in paragraphs
 - p5-text-bytes-and-unicode.html: done — tokeniser setup callout, length units and UTF-8 byte roles as lists, tables for NFC/NFKC and spaces vs tabs, fix callouts for streaming and filters
 - p6-matrix-multiplies-and-flops.html: done — dot-product and cosine table, FLOP formula on its own line, rules-of-thumb h3, bandwidth/compute limits as lists, roofline rows table, MFU/decoding tips and cache caveat
+- p7-gpu-memory-budgets.html: done — experiment callout, dtype bytes as a list, tables for training bytes and allocator numbers, activations split into h3s, KV-cache and OOM fix callouts, interview answers in paragraphs
