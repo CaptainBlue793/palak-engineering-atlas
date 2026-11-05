@@ -11,3 +11,4 @@
 - 01-what-is-ml.html: done — leads shortened, bot-rule exceptions and ML steps as lists, learning kinds as lists, hold-out tip callout, use case and interview answers split
 - 02-ml-workflow.html: done — leads shortened, experiment house callout, framing questions and data oddities as lists, test-set warn and hand-over tip callouts, error-table follow-ups as list, use case and interview answers split
 - 03-data-splits.html: done — leads shortened, experiment house callout, three sets and leakage forms as lists, grouped/time sections split, leakage-question tip callout, use case and interview answers split
+- 04-linear-regression.html: done — leads shortened, model and squaring effects as lists, outlier warn and collinearity fix callouts, coefficient cautions and residual patterns as lists, use case and interview answers split
