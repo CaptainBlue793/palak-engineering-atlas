@@ -5,3 +5,4 @@
 - p3-disks-and-files.html: done — split lead, block-size and two-lessons lists, index-fraction and cold/warm tip callouts, SSD story and interview answers split
 - p4-data-types.html: done — split lead, numbers intro, money/bigint/text/time/jsonb tip callouts, text-types list, json vs jsonb table, quiz explain clarified
 - p5-json-csv.html: done — split lead, COPY vs \copy list, three-costs and ranking lists, encoding and index-rebuild tips, arrow-operator list, gene story and interview answers split
+- p6-python-psycopg.html: done — split lead, connection/cursor list and type-mapping table, injection intro, non-parameter list, filter-in-SQL tip, transaction intro, autocommit cases list, TalkTalk story and interview answers split
