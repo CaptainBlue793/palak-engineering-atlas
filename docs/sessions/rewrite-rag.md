@@ -13,3 +13,4 @@
 - 03-loading-documents.html: done — experiment box, HTML loader steps and PDF problems as lists, regex warn and fix callouts for PDFs and tables, structure and metadata as lists; split use case and answers
 - 04-chunking.html: done — experiment box, limits as list and size trade-off table, structural/recursive and semantic costs as lists, default-settings tip; split use case and answers
 - 05-embedding-models.html: done — experiment box, benchmark weaknesses and prefixes as lists, model-size table, shortlist rule tip and prefix warn, domain-fit split as list with fix callout; split use case and answers
+- 06-exact-vector-search.html: done — experiment box, brute-force steps and batching as lists with in-practice tip, flat-index features as list, scaling rule tip; split use case and answers
