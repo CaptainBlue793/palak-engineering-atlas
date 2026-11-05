@@ -15,3 +15,4 @@
 - 05-vpc-networking.html: done — lead split, prerequisites split, three addressing rules and public-edge rule as tips, stateless-ACL warning as steps, endpoint reasons and flow-log reading as lists, Slack case and answers split
 - 06-iam.html: done — lead split, policy attachment and ceilings as lists with a never-grant warning, policy loop as steps, conditions and access-key reasons listed, IMDSv2 fix tip, Capital One path as steps, answers split
 - 07-containers-docker.html: done — lead fragment fixed, command-in-a-file tip, one-machine volume warning, VM and container as a list, what-a-container-is-not warning, Google case reasons listed, answers split
+- 08-dockerfiles.html: done — JSON-form CMD warning, cache-miss chain as steps, ordering rule and base-image habits as tips, root risks and .dockerignore benefits listed, build-secret warning, low-port tip, Codecov chain as steps, answers split
