@@ -9,3 +9,4 @@
 - p7-keyword-search-basics.html: done — experiment box, postings examples as list, tokeniser trade-off table, TF/IDF/TF-IDF as ordered steps, rankings as list; split use case and answers
 - p8-ranking-metrics.html: done — experiment box, label kinds and sources as lists, warn callouts for incomplete labels and the precision@k cap, nDCG as steps; split use case and answers
 - 01-what-rag-is.html: done — experiment box, closed-book failures and RAG steps as lists, approaches and limits as lists with in-practice tip; split use case and answers
+- 02-first-rag-pipeline.html: done — experiment box, offline/online stages as ordered lists, k trade-off and prompt rules as lists with tip callouts; split use case and answers
