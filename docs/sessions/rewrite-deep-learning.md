@@ -14,3 +14,4 @@
 - 06-activation-functions.html: done — experiment callout, saturation and ordering surprises as lists, dead-unit results table and learning-rate fix callout, GELU/SiLU uses as list, two-layer tip, split model answers
 - 07-losses-for-neural-networks.html: done — experiment callout, loss forms and competing losses as lists, multi-label/BCE tip, smoothing warning, AP-before-reweighting fix, regression pulls as list and MSE-vs-Huber tip, split model answers
 - 08-sgd-and-mini-batches.html: done — experiment callout, cost/noise and per-epoch/per-second as lists, batch-size tip, learning-rate practices and stability regimes as lists, ravine table, split model answers
+- 09-weight-initialisation.html: done — experiment callout, symmetry steps as a list, zero-vs-constant list and bias tip, Xavier/Kaiming as a list with fan-in explained, ReLU column read-out, default-looks-alive warning, rule-of-thumb tip, split use case and model answers
