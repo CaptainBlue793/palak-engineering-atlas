@@ -9,3 +9,4 @@
 - p7-gpu-memory-budgets.html: done — experiment callout, dtype bytes as a list, tables for training bytes and allocator numbers, activations split into h3s, KV-cache and OOM fix callouts, interview answers in paragraphs
 - p8-hugging-face-and-model-files.html: done — experiment callout, model-card and safetensors parts as lists, tables for repo sizes, load timings, EOS tokens and the pickle canary, revision/licence/pickle h3s, fix callouts, interview answers split
 - 01-what-an-llm-is.html: done — experiment callout, first-token table, side-effects warn, greedy/KV and stopping as lists, base vs chat as a list, how-to-read list and h3s, template tip, interview answers split
+- 02-tokenisation-bpe.html: done — experiment callout, characters-vs-words table, merge loop as ordered steps, merge/encoding/pre-tokenisation h3s, hello-ids and training-mix tables, vocab-size findings as lists, surprises list, interview answers split
