@@ -5,3 +5,4 @@
 - p3-pandas.html: done — loc/iloc table, split-apply-combine as steps, fix callouts for chained assignment and validate, use case and interview answers split
 - p4-linear-algebra.html: done — vector/norm and similarity ideas as lists, rank explained with a near-copies warn callout, least squares as numbered steps, use case and interview answers split
 - p5-calculus.html: done — leads shortened, slope signs and step-size failure modes as lists, proof callout for steepest descent, chain as steps, use case and interview answers split
+- p6-probability.html: done — independence examples as list, P(A|B) order warn callout, Bayes terms as list, base-rate counts table, variance rules as list, expectation tip, use case and interview answers split
