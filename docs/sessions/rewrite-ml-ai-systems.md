@@ -6,3 +6,4 @@ Branch `rewrite/ml-ai-systems`. One line per chapter, following `docs/content-st
 - p2-numpy-pandas.html: done — split leads and dense paragraphs; dtypes, vectorised operations, axis rule and broadcasting rule as lists; interview answers in paragraphs.
 - p3-linear-algebra.html: done — split leads and dense paragraphs; L1/L2, matrix facts as lists; dot-product formula on its own line; interview answers in paragraphs.
 - p4-calculus.html: done — split leads and long paragraphs; combining rules, worked descent steps, backprop observations and vanishing/exploding cases as lists; formula on its own line.
+- p5-probability-stats.html: done — split lead and dense paragraphs; 68–95–99.7 rule, standard-error example, Bayes counting and prior/likelihood/posterior as lists; fraud decision as a table; threshold rule and long-tail advice as callouts.
