@@ -9,3 +9,4 @@
 - p7-sets-relational-algebra.html: done — split lead, set/bag lists and warn callout, operator intro, join surprises list, set-operator questions list, UNION ALL tip, pushdown sides list, data-lake story and interview answers split
 - p8-data-size-math.html: done — split lead, varlena and index-entry lists, estimate warn, column-order list and tip, GitLab story and interview answers split, quiz explains clarified
 - 01-relational-model.html: done — split lead, navigational-designs and gain/give-up lists, planner tip, System R story split, schema/instance table, schema-namespace warn, interview answers split
+- 02-filtering-sorting.html: done — split lead, BETWEEN trap list and half-open tip, LIKE/sargable paragraphs split, bare-column tip, FETCH list, OFFSET problems list, Slack story and interview answers split
