@@ -16,3 +16,4 @@
 - 06-iam.html: done — lead split, policy attachment and ceilings as lists with a never-grant warning, policy loop as steps, conditions and access-key reasons listed, IMDSv2 fix tip, Capital One path as steps, answers split
 - 07-containers-docker.html: done — lead fragment fixed, command-in-a-file tip, one-machine volume warning, VM and container as a list, what-a-container-is-not warning, Google case reasons listed, answers split
 - 08-dockerfiles.html: done — JSON-form CMD warning, cache-miss chain as steps, ordering rule and base-image habits as tips, root risks and .dockerignore benefits listed, build-secret warning, low-port tip, Codecov chain as steps, answers split
+- 09-registries.html: done — registry kinds and blob/manifest as lists, three operational facts as a tip, two scan points listed, scanner limits and triage as a warn callout, Docker Hub case split with repairs listed, answers split
