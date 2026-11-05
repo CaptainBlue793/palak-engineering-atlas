@@ -11,3 +11,4 @@
 - 01-lld-interview.html: done — split lead and round-mixup paragraph, timeline dependencies and follow-up examples as lists, no-correct-design and stub-the-rest callouts, split scope-cut use case and model answers
 - 02-requirements-to-classes.html: done — split lead, question examples and noun/verb trick as lists, batch-defaults tip, actors-aren't-classes list, check-then-save race as steps, split model answers
 - 03-solid-srp-ocp.html: done — split lead and SRP definition into a list, split-check and choose-what-to-close callouts, switch violation as list, in-practice callout, Logback steps as list, split model answers
+- 04-solid-lsp-isp-dip.html: done — split lead, behaviour and contract-test parts as lists, unsupported-operation warn and split-interface fix callouts, fat-interface harms as list, DIP parts as ordered list, vendor-shaped warn and dependency-direction tip, provider switch as list, split model answers
