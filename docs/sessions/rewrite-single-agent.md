@@ -4,3 +4,4 @@
 - p2-chat-messages-and-roles.html: done — experiment box, roles list, transcript-shape and parallel-result tables, template list and cards, token table
 - p5-calculus.html: done — leads shortened, slope signs and step-size failure modes as lists, proof callout for steepest descent, chain as steps, use case and interview answers split
 - p3-json-and-json-schema.html: done — experiment box, JSON types list and parser table, schema rules list, types-only vs full results table, validation tip, Pydantic warn callout, usecase and interview answers split
+- p4-tokens-and-cost.html: done — experiment box, token examples list, prefill/cache table, per-step logging tip, two-changes table and stable-first rule, simulator setup list, usecase and interview answers split
