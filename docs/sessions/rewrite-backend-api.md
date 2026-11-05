@@ -11,3 +11,4 @@
 - 01-what-a-backend-does.html: done — leads split, experiment callout, HTTP exchange and backend parts lists, state rule tip, Hyrum's law and contract chapters list, course map table, GitLab use case and answers split
 - 02-http-in-depth.html: done — leads split, experiment callout, safe/idempotent lists, status classes table and grouped code lists, 200-for-error warn, headers table, negotiation table and compression tip, keep-alive table and client tip, HTTP/2-3 list, use case and answers split
 - 03-first-fastapi-service.html: done — leads split, experiment callout and five-jobs list, route details list, explicit-declaration and conversion lists, 422 split, separate-models tip, docs list and in-practice tip, Peloton use case and answers split
+- 04-rest-resource-design.html: done — leads split, experiment callout and guessable-URL list, identifier table and tip, actions-as-nouns rule, link/embed/expand table, REST-misfit table, Netflix use case and answers split
