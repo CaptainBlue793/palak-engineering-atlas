@@ -8,3 +8,4 @@ Branch `rewrite/ml-ai-systems`. One line per chapter, following `docs/content-st
 - p4-calculus.html: done — split leads and long paragraphs; combining rules, worked descent steps, backprop observations and vanishing/exploding cases as lists; formula on its own line.
 - p5-probability-stats.html: done — split lead and dense paragraphs; 68–95–99.7 rule, standard-error example, Bayes counting and prior/likelihood/posterior as lists; fraud decision as a table; threshold rule and long-tail advice as callouts.
 - p6-logs-softmax.html: done — split lead and dense paragraphs; log examples, useful ln values, sigmoid ranges and softmax worked example as lists; temperature as a table; why-logs as a proof callout; framework advice as a tip.
+- p7-what-training-means.html: done — split leads and dense paragraphs; label sources, leaks, training setup, batch-size trade-off, MAE/RMSE, baselines and lifecycle as lists; training vs inference as a table; validation-curve rule as a tip.
