@@ -6,3 +6,4 @@
 - p4-failure-arithmetic.html: done — split lead, parallel formula on its own line, cluster-size and MTBF/MTTR tables, correlated-failure causes as a list, fix callouts
 - p5-clocks-on-one-machine.html: done — split lead and clock paragraphs, unplanned steps as a list with warn, leap-second section split, inject-the-clock tip, multi-paragraph use case and answers
 - p6-hashing.html: done — split lead and placement-hash intro, Math.abs warn, hashCode structure and statistical balance as h3s, reshuffle table, hot-key fix tip, multi-paragraph answers
+- p7-reading-papers.html: done — split lead and prerequisites, five Cs as a list, safety/liveness split with tip, claim kinds as a table, proof invariants as a list with method tip, observeTerm warn, multi-paragraph use case and answers
