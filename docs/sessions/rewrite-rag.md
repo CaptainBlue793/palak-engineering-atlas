@@ -18,3 +18,4 @@
 - 08-ivf-and-quantisation.html: done — experiment box, IVF and PQ as ordered steps, nlist tip and queries-are-not-documents warn, scalar/binary as list with rescore fix callout, memory estimate as steps; split use case and answers
 - 09-vector-databases-and-filters.html: done — experiment box, typed-metadata tip, pre/post-filtering split with short-results warn and a during-the-walk h3, selectivity rule tip; split use case and answers
 - 10-prompting-with-context.html: done — experiment box, template rules as list with version tip, position and abstention tables, warn callouts for the cost of abstaining and context length; split use case and answers
+- 11-bm25.html: done — experiment box, IDF/tf parts and k1/b values as lists, measure-b and defaults-first tips, where-BM25-wins and analyser filters as lists with analyser rule callout; split use case and answers
