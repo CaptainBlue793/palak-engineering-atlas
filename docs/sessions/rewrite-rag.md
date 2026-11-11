@@ -22,3 +22,4 @@
 - 12-hybrid-search.html: done — experiment box, retriever strengths as list, score-scale table, RRF k as h3 with list, honest-alpha warn and measure-before-after tip; split use case and answers
 - rag/13-reranking.html: done — experiment box, bi/cross-encoder as list, pipeline as ordered steps with depth warn, latency table with in-practice tip, LLM reranker costs as list, measure-the-lift rule tip; split use case and answers
 - rag/14-query-rewriting.html: done — experiment box, query/document gap as list, rewrite risks as list with keep-the-original fix, HyDE anchor tip, costs and per-method risks as lists with averages-mislead warn; split use case and answers
+- rag/15-routing-and-decomposition.html: done — experiment box, reasons to split indexes as list, router and decomposition results as tables with route-only-when-accurate tip, model-split failures and multi-hop loop as lists, combining options as lists; split use case and answers
