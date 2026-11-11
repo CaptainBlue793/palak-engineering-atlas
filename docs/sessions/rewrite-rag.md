@@ -20,3 +20,4 @@
 - 10-prompting-with-context.html: done — experiment box, template rules as list with version tip, position and abstention tables, warn callouts for the cost of abstaining and context length; split use case and answers
 - 11-bm25.html: done — experiment box, IDF/tf parts and k1/b values as lists, measure-b and defaults-first tips, where-BM25-wins and analyser filters as lists with analyser rule callout; split use case and answers
 - 12-hybrid-search.html: done — experiment box, retriever strengths as list, score-scale table, RRF k as h3 with list, honest-alpha warn and measure-before-after tip; split use case and answers
+- rag/13-reranking.html: done — experiment box, bi/cross-encoder as list, pipeline as ordered steps with depth warn, latency table with in-practice tip, LLM reranker costs as list, measure-the-lift rule tip; split use case and answers
