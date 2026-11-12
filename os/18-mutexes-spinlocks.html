@@ -38,8 +38,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 18</span><span class="pill">Intermediate</span><span class="pill">⏱ 50 min</span></div>
     <h1>Mutexes &amp; <span class="grad">Spinlocks</span></h1>
-    <p class="lead"><a href="17-race-conditions.html">Chapter 17</a> ended on a circle: a lock made from ordinary reads and writes has the same race as the code it protects. The way out is hardware. Every CPU has an instruction that reads a value and writes a new one as a single indivisible step, and a lock is a small amount of code wrapped around it.</p>
-    <p class="lead">What that code does when the lock is already taken is the interesting part. It can <b>spin</b>, burning CPU until the lock is free, or <b>sleep</b>, and pay for a trip through the kernel. This chapter builds both, shows how Linux's <code>pthread_mutex</code> gets the best of each, and looks at what locks cost once many threads want them.</p>
+    <p class="lead"><a href="17-race-conditions.html">Chapter 17</a> ended on a circle: a lock made from ordinary reads and writes has the same race as the code it protects. The way out is hardware. Every CPU has an instruction that reads a value and writes a new one as one indivisible step, and a lock is a little code wrapped around it.</p>
+    <p class="lead">The interesting part is what that code does when the lock is taken. It can <b>spin</b>, burning CPU until the lock is free, or <b>sleep</b> and pay for a trip through the kernel. This chapter builds both, shows how Linux's <code>pthread_mutex</code> gets the best of each, and measures what locks cost under contention.</p>
     <ul class="objectives">
       <li>Explain test-and-set and compare-and-swap, and build a spinlock from one of them</li>
       <li>Decide when spinning beats sleeping, and why spinning is dangerous in user space</li>
@@ -61,7 +61,8 @@
   </div>
 
   <h2>The instruction that breaks the circle</h2>
-  <p>The broken lock was <code>while (busy) ; busy = 1;</code>. Two threads could both read 0 before either wrote 1. What is needed is a way to read the old value and write the new one with nothing able to come between. CPUs provide two such operations, and C11 exposes both in <code>&lt;stdatomic.h&gt;</code>.</p>
+  <p>An <b>atomic</b> instruction reads a memory location and writes it as one step that no other core can interrupt. That is exactly what a lock needs.</p>
+  <p>Recall the broken lock: <code>while (busy) ; busy = 1;</code>. Two threads could both read 0 before either wrote 1. The fix is to read the old value and write the new one with nothing able to come between. CPUs provide such operations, and C11 exposes them in <code>&lt;stdatomic.h&gt;</code>:</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>Operation</th><th>What it does, atomically</th><th>x86 instruction</th><th>C11</th></tr></thead>
@@ -72,7 +73,8 @@
       </tbody>
     </table>
   </div>
-  <p>The core makes the step indivisible by holding the cache line that contains the variable exclusively for the duration of the instruction, so no other core can read or write it in between (<a href="32-multicore-caches-numa.html">Chapter 32</a>). With test-and-set, the lock is four lines:</p>
+  <p>How does the core make the step indivisible? It holds the cache line that contains the variable exclusively for the whole instruction, so no other core can read or write it in between (<a href="32-multicore-caches-numa.html">Chapter 32</a>).</p>
+  <p>With test-and-set, the lock is four lines:</p>
 <pre class="code"><span class="k">#include</span> <span class="s">&lt;stdatomic.h&gt;</span>
 
 <span class="k">typedef</span> <span class="k">struct</span> { <span class="t">atomic_flag</span> held; } <span class="t">spinlock_t</span>;      <span class="c">/* initialise with { ATOMIC_FLAG_INIT } */</span>
@@ -87,22 +89,45 @@
 {
     <span class="f">atomic_flag_clear</span>(&amp;l-&gt;held);
 }</pre>
-  <p>If two threads call <code>spin_lock</code> at the same instant, the hardware orders their two exchanges. One of them gets back 0 and owns the lock; the other gets back 1 and loops. Mutual exclusion holds. The <code>pause</code> instruction changes nothing logically; it tells the core this is a wait loop, which saves power and lets a hyperthread sharing the core get more done.</p>
-  <p>For something as small as the counter of <a href="17-race-conditions.html">Chapter 17</a> you don't need a lock at all: <code>atomic_fetch_add(&amp;counter, 1)</code> compiles to one <code>lock add</code> instruction and is correct from any number of threads. Locks are for critical sections longer than one instruction.</p>
+  <p>Suppose two threads call <code>spin_lock</code> at the same instant. The hardware puts their two exchanges in some order:</p>
+  <ul>
+    <li>One thread gets back 0, so it owns the lock.</li>
+    <li>The other gets back 1, so it loops and tries again.</li>
+  </ul>
+  <p>Mutual exclusion holds. The <code>pause</code> instruction changes nothing logically. It tells the core this is a wait loop, which saves power and lets a hyperthread sharing the core get more done.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: one instruction needs no lock</div>
+    <p class="mb0">For something as small as the counter of <a href="17-race-conditions.html">Chapter 17</a>, you don't need a lock at all. <code>atomic_fetch_add(&amp;counter, 1)</code> compiles to one <code>lock add</code> instruction and is correct from any number of threads. Locks are for critical sections longer than one instruction.</p>
+  </div></div>
 
   <h2>Spinlocks</h2>
-  <p>A thread waiting for a <b>spinlock</b> stays on its core, running the loop until the lock is free. That is the right thing to do in exactly one situation: the lock will be released <i>very</i> soon by a thread that is <i>running right now</i> on another core. Then the wait is a few dozen nanoseconds, far less than any alternative.</p>
+  <p>A thread waiting for a <b>spinlock</b> stays on its core, running the loop until the lock is free. That is right in exactly one situation: the lock will be released <i>very</i> soon by a thread that is <i>running right now</i> on another core. Then the wait is a few dozen nanoseconds, far less than any alternative.</p>
   <p>It goes wrong in three ways:</p>
   <ul>
     <li><b>Long critical sections.</b> Every waiter burns a whole core for the entire wait. Four threads and a 1 ms critical section turn three cores into heaters.</li>
     <li><b>The holder isn't running.</b> If the thread holding the lock is preempted, the waiters spin for its whole absence, perhaps several time slices, and their spinning is what keeps it off the CPU. This is <b>lock-holder preemption</b>. On a single core it is the normal case: if you are spinning, the holder can't be running.</li>
     <li><b>No fairness.</b> Whoever executes the exchange at the lucky moment wins. A thread can lose again and again, so bounded waiting isn't met.</li>
   </ul>
-  <p>The kernel uses spinlocks heavily, because it can rule those problems out: it disables preemption while one is held, keeps the protected sections to a handful of instructions, and uses a queued design that hands the lock over in arrival order. It also has no choice in interrupt handlers, which can't sleep. User programs have none of those guarantees, since the scheduler can preempt them at any instruction, so a pure spinlock in application code is almost always a mistake.</p>
+  <p>The kernel uses spinlocks heavily, because it can rule all three problems out:</p>
+  <ul>
+    <li>It disables preemption while a spinlock is held, so the holder is always running.</li>
+    <li>It keeps the protected sections to a handful of instructions.</li>
+    <li>It uses a queued design that hands the lock over in arrival order, which restores fairness.</li>
+  </ul>
+  <p>It also has no choice in interrupt handlers, which can't sleep.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">User space has none of these guarantees</div>
+    <p class="mb0">The scheduler can preempt an application thread at any instruction, including while it holds a lock. So a pure spinlock in application code is almost always a mistake.</p>
+  </div></div>
 
   <h2>Sleeping locks and the futex</h2>
-  <p>A <b>mutex</b> does the other thing: if the lock is taken, the thread asks the kernel to put it to sleep until the lock is released. The waiting costs no CPU, and the core runs something else. The obvious implementation makes every lock and unlock a system call, which would add hundreds of nanoseconds to operations that mostly don't contend at all.</p>
-  <p>Linux's answer is the <b>futex</b>, "fast user-space mutex" (2003). The lock's state is a plain integer in the program's own memory. Taking a free lock and releasing a lock nobody is waiting for are each a single atomic instruction, with no kernel involved. Only when there is contention does a thread call into the kernel:</p>
+  <p>A <b>mutex</b> does the other thing. If the lock is taken, the thread asks the kernel to put it to sleep until the lock is released. The waiting costs no CPU, and the core runs something else.</p>
+  <p>The obvious implementation makes every lock and unlock a system call. That would add hundreds of nanoseconds to operations that mostly don't contend at all.</p>
+  <p>Linux's answer is the <b>futex</b>, "fast user-space mutex" (2003). The lock's state is a plain integer in the program's own memory:</p>
+  <ul>
+    <li>Taking a free lock is a single atomic instruction, with no kernel involved.</li>
+    <li>Releasing a lock nobody is waiting for is also a single atomic instruction.</li>
+    <li>Only when there is <b>contention</b> (another thread already wants the lock) does a thread call into the kernel.</li>
+  </ul>
+  <p>The kernel offers two operations for that case:</p>
   <ul>
     <li><code>futex(addr, FUTEX_WAIT, val)</code>: "put me to sleep, but only if <code>*addr</code> still equals <code>val</code>".</li>
     <li><code>futex(addr, FUTEX_WAKE, n)</code>: "wake up to <code>n</code> threads sleeping on <code>addr</code>".</li>
@@ -142,11 +167,15 @@
     </ol>
     <figcaption><b>One contended lock and unlock.</b> If B had never arrived, A's lock and unlock would have been two atomic instructions and nothing else. The kernel is involved only when someone has to wait.</figcaption>
   </figure>
-  <p>The value passed to <code>FUTEX_WAIT</code> closes a gap. Between B deciding to sleep and B actually sleeping, A might unlock and send its wake-up to nobody. The kernel checks the word and queues the thread as one atomic step: if the word has changed, the call returns at once instead of sleeping. <a href="19-condition-variables.html">Chapter 19</a> calls this the lost wake-up problem.</p>
-  <p><code>pthread_mutex_lock</code> in glibc is built this way: about 20 ns when uncontended, a system call only under contention. Most modern mutexes add one refinement and <b>spin briefly before sleeping</b>, on the bet that the holder is about to finish. Go's, Java's and Rust's standard mutexes all do it, and glibc offers it as <code>PTHREAD_MUTEX_ADAPTIVE_NP</code>.</p>
+  <p>The value passed to <code>FUTEX_WAIT</code> closes a gap. Between B deciding to sleep and B actually sleeping, A might unlock and send its wake-up to nobody. So the kernel checks the word and queues the thread as one atomic step. If the word has changed, the call returns at once instead of sleeping. <a href="19-condition-variables.html">Chapter 19</a> calls this the lost wake-up problem.</p>
+  <p><code>pthread_mutex_lock</code> in glibc is built this way. It takes about 20 ns when uncontended and makes a system call only under contention.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: spin briefly, then sleep</div>
+    <p class="mb0">Most modern mutexes add one refinement: they <b>spin briefly before sleeping</b>, betting that the holder is about to finish. Go's, Java's and Rust's standard mutexes all do it, and glibc offers it as <code>PTHREAD_MUTEX_ADAPTIVE_NP</code>.</p>
+  </div></div>
 
   <h2>Spin, sleep or both?</h2>
-  <p>Each thread repeats: 4 µs of its own work, then a critical section under one shared lock. Change the lock, the number of threads and cores, and the length of the critical section. The table underneath compares all three locks for the current setting.</p>
+  <p>Spinning wins when waits are short and the holder is running; sleeping wins otherwise. The simulator lets you see both cases.</p>
+  <p>Each thread repeats 4 µs of its own work, then a critical section under one shared lock. Change the lock, the number of threads and cores, and the length of the critical section. The table underneath compares all three locks for the current setting.</p>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">One lock, 400 µs: where the CPU time goes</span><span class="p-tag">Interactive</span></div>
@@ -169,11 +198,17 @@
     <div class="panel-foot">A model: one tick is a microsecond; a sleeping thread costs 1 µs to block and 8 µs to wake and get back on a core; the time slice is 50 µs (real ones are milliseconds, so real lock-holder preemption is far worse); "spin, then sleep" spins for at most 4 µs. A released lock is free for any running thread to take, as with a real futex mutex. Letters mark which thread a long stretch belongs to.</div>
   </div>
 
-  <p>Things to notice. With a 2 µs critical section on 4 cores, the spinlock finishes the most sections (198) and the sleeping mutex the fewest (185). The mutex spends about a quarter of the CPU on going to sleep and waking, for waits that were shorter than the wake-up itself. With a 40 µs critical section all three complete the same work, but the spinlock burns over 70% of four cores doing it, while the mutex leaves them idle for someone else.</p>
-  <p>Now set 1 core: the spinlock collapses to 2 sections against the mutex's 7, because the holder is preempted inside the critical section and each waiter spins away a full time slice. "Spin, then sleep" is never the best lock in this model and never far from it. That is why it is the default almost everywhere: it doesn't have to know in advance which case it is in.</p>
+  <p>Things to notice:</p>
+  <ul>
+    <li><b>Short sections, 4 cores.</b> With a 2 µs critical section, the spinlock finishes the most sections (198) and the sleeping mutex the fewest (185). The mutex spends about a quarter of the CPU going to sleep and waking, for waits shorter than the wake-up itself.</li>
+    <li><b>Long sections, 4 cores.</b> With a 40 µs critical section, all three complete the same work. But the spinlock burns over 70% of four cores doing it, while the mutex leaves them idle for someone else.</li>
+    <li><b>One core.</b> The spinlock collapses to 2 sections against the mutex's 7. The holder is preempted inside the critical section, and each waiter spins away a full time slice.</li>
+  </ul>
+  <p>"Spin, then sleep" is never the best lock in this model, and never far from it. That is why it is the default almost everywhere: it doesn't have to know in advance which case it is in.</p>
 
   <h2>Contention and granularity</h2>
-  <p>A lock makes part of the program run one thread at a time, and that part limits everything. If 5% of each request's work is inside one shared lock, then no matter how many cores you add, throughput can't exceed 20 times a single core's (Amdahl's law), and long before that limit, threads are queuing. A lock is <b>contended</b> when threads often find it taken; contended locks are where multithreaded programs lose their scaling.</p>
+  <p>A lock makes part of the program run one thread at a time, and that part limits everything else. A lock is <b>contended</b> when threads often find it taken. Contended locks are where multithreaded programs lose their scaling.</p>
+  <p>Here is how hard the limit is. Suppose 5% of each request's work is inside one shared lock. Then no matter how many cores you add, throughput can't exceed 20 times a single core's. This is <b>Amdahl's law</b>: the serial part caps the speed-up. Long before that limit, threads are already queuing.</p>
   <p>The main design choice is <b>granularity</b>: how much data one lock covers.</p>
   <div class="table-wrap">
     <table class="t cmp">
@@ -187,7 +222,15 @@
       </tbody>
     </table>
   </div>
-  <p>Before splitting a lock, shorten what it protects. Three habits remove most contention. Do the expensive work (allocation, formatting, hashing) <i>outside</i> the lock and only publish the result inside. Never hold a lock across I/O or anything else that can block. And don't call code you don't control, such as a callback, while holding one. To find out whether a lock is the problem, look at where threads are waiting, not where they are computing:</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: shorten what the lock protects before splitting it</div>
+    <p>Three habits remove most contention:</p>
+    <ul class="mb0">
+      <li>Do the expensive work (allocation, formatting, hashing) <i>outside</i> the lock, and only publish the result inside.</li>
+      <li>Never hold a lock across I/O or anything else that can block.</li>
+      <li>Don't call code you don't control, such as a callback, while holding one.</li>
+    </ul>
+  </div></div>
+  <p>To find out whether a lock is the problem, look at where threads are <i>waiting</i>, not where they are computing:</p>
 <pre class="code"><span class="c">$</span> strace -c -f -e trace=futex -p <span class="m">4120</span>        <span class="c"># futex calls only happen under contention</span>
 % time     seconds  usecs/call     calls    errors syscall
 <span class="m">100.00</span>   <span class="m">41.208133</span>         <span class="m">212</span>    <span class="m">194377</span>     <span class="m">31020</span> futex
@@ -196,7 +239,10 @@
 
   <div class="callout usecase">
     <div class="ico">🔐</div>
-    <div class="body"><div class="title">The Big Kernel Lock: fifteen years of making one lock smaller</div><p>When Linux first supported multiprocessor machines, in version 2.0 (1996), it did so in the simplest way that could be correct: a single spinlock, the <b>Big Kernel Lock</b>, taken on every entry to the kernel. Only one CPU could execute kernel code at a time. A two-processor machine ran user programs in parallel, but as soon as they made system calls they queued. It was the coarsest granularity possible, and it was the right first step, because nothing in the kernel had been written with concurrency in mind. Then the work of splitting it began: separate locks for the scheduler, for each file system, for each inode, for each network socket, release after release, each change exposing code that had quietly depended on the big lock. The last users were removed and the lock deleted in version 2.6.39, in 2011. Python's Global Interpreter Lock is the same design with the same history: one lock that makes a single-threaded runtime safe, simple and fast on one core, which took decades to make optional (the free-threaded build arrived in Python 3.13). The lesson both teach: a coarse lock is cheap to add and very expensive to remove, because everything written under it comes to rely on it.</p></div>
+    <div class="body"><div class="title">The Big Kernel Lock: fifteen years of making one lock smaller</div><p>When Linux first supported multiprocessor machines, in version 2.0 (1996), it did so in the simplest way that could be correct. A single spinlock, the <b>Big Kernel Lock</b>, was taken on every entry to the kernel, so only one CPU could execute kernel code at a time. A two-processor machine ran user programs in parallel, but as soon as they made system calls they queued.</p>
+<p>It was the coarsest granularity possible, and it was the right first step, because nothing in the kernel had been written with concurrency in mind. Then the work of splitting it began, release after release: separate locks for the scheduler, for each file system, for each inode, for each network socket. Each change exposed code that had quietly depended on the big lock. The last users were removed and the lock deleted in version 2.6.39, in 2011.</p>
+<p>Python's Global Interpreter Lock is the same design with the same history. One lock makes a single-threaded runtime safe, simple and fast on one core, and it took decades to make optional (the free-threaded build arrived in Python 3.13).</p>
+<p>The lesson both teach: a coarse lock is cheap to add and very expensive to remove, because everything written under it comes to rely on it.</p></div>
   </div>
 
   <h2>Reader–writer locks</h2>
@@ -215,7 +261,12 @@
     <span class="f">table_put</span>(key, v);
     <span class="f">pthread_rwlock_unlock</span>(&amp;rw);
 }</pre>
-  <p>It helps when reads are much more common than writes <i>and</i> the read sections are long enough to overlap. It is not a free upgrade. Taking the lock for reading still writes to shared memory, to count the readers, so every reader drags the lock's cache line between cores; for short sections a plain mutex is often faster. And the policy matters: if readers are always admitted while other readers hold the lock, a steady stream of them can keep a writer waiting for ever (<a href="21-classic-sync-problems.html">Chapter 21</a>). Data that is read constantly and changed rarely is often better served by schemes where readers take no lock at all (<a href="26-lock-free.html">Chapter 26</a>).</p>
+  <p>It helps when reads are much more common than writes <i>and</i> the read sections are long enough to overlap. It is not a free upgrade, for two reasons:</p>
+  <ul>
+    <li><b>Readers still write.</b> Taking the lock for reading writes to shared memory, to count the readers. So every reader drags the lock's cache line between cores, and for short sections a plain mutex is often faster.</li>
+    <li><b>The policy matters.</b> If readers are always admitted while other readers hold the lock, a steady stream of them can keep a writer waiting for ever (<a href="21-classic-sync-problems.html">Chapter 21</a>).</li>
+  </ul>
+  <p>Data that is read constantly and changed rarely is often better served by schemes where readers take no lock at all (<a href="26-lock-free.html">Chapter 26</a>).</p>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
     <ul class="mb0">
@@ -229,9 +280,9 @@
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> What is the difference between a spinlock and a mutex, and when would you use each?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Both give mutual exclusion; they differ in what a thread does when the lock is already held. With a spinlock it loops on an atomic test-and-set until it gets the lock, staying on the CPU. With a mutex it asks the kernel to put it to sleep and is woken when the lock is released. Spinning is cheaper when the wait is shorter than a sleep and wake-up, which cost microseconds, and when the holder is running on another core, so it is used inside the kernel for very short sections and in interrupt context, where sleeping isn't allowed. A mutex is right for anything longer, for anything that might block while holding the lock, and in user space generally, where the holder can be preempted and spinners would waste whole time slices. In practice a modern mutex is a hybrid: an atomic instruction when uncontended, a short spin, then a futex sleep.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Both give mutual exclusion; they differ in what a thread does when the lock is already held. With a spinlock it loops on an atomic test-and-set until it gets the lock, staying on the CPU. With a mutex it asks the kernel to put it to sleep, and is woken when the lock is released.</p><p>Spinning is cheaper when the wait is shorter than a sleep and wake-up, which cost microseconds, and when the holder is running on another core. So it is used inside the kernel for very short sections, and in interrupt context, where sleeping isn't allowed.</p><p>A mutex is right for anything longer, for anything that might block while holding the lock, and in user space generally, where the holder can be preempted and spinners would waste whole time slices. In practice a modern mutex is a hybrid: an atomic instruction when uncontended, a short spin, then a futex sleep.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> How does <code>pthread_mutex_lock</code> avoid a system call in the common case?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>It is built on futexes. The mutex's state is an integer in user memory. Locking does a compare-and-swap from 0 to 1; if that succeeds the thread owns the lock, and no kernel call was made. Unlocking decrements it, and if no waiter was recorded that is also the end. Only when the CAS fails does the thread mark the lock as contended and call <code>futex</code> with <code>FUTEX_WAIT</code>, passing the value it expects to find. The kernel checks that the word still has that value and puts the thread on a wait queue keyed by the address, atomically, so a wake-up that happens in between isn't lost. The unlocking thread sees the contended state and calls <code>FUTEX_WAKE</code> to wake one sleeper. So the kernel is only involved when a thread really has to wait, and since most acquisitions in a well-designed program are uncontended, the average cost is tens of nanoseconds.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>It is built on futexes. The mutex's state is an integer in user memory. Locking does a compare-and-swap from 0 to 1; if that succeeds, the thread owns the lock and no kernel call was made. Unlocking decrements it, and if no waiter was recorded, that is also the end.</p><p>Only when the CAS fails does the thread mark the lock as contended and call <code>futex</code> with <code>FUTEX_WAIT</code>, passing the value it expects to find. The kernel checks that the word still has that value and puts the thread on a wait queue keyed by the address, atomically, so a wake-up that happens in between isn't lost. The unlocking thread sees the contended state and calls <code>FUTEX_WAKE</code> to wake one sleeper.</p><p>So the kernel is only involved when a thread really has to wait. Since most acquisitions in a well-designed program are uncontended, the average cost is tens of nanoseconds.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->
