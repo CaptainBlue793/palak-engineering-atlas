@@ -34,7 +34,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 28</span><span class="pill">Advanced</span><span class="pill">⏱ 50 min</span></div>
     <h1>I/O Multiplexing: <span class="grad">select, poll, epoll</span></h1>
-    <p class="lead">A chat server holds 50,000 open connections. At any instant perhaps twenty of them have something to say; the rest are idle. Giving each connection its own thread means 50,000 threads asleep in <code>read()</code>. The alternative is to turn the question round. Instead of each thread asking "is there data on my socket?", one thread asks the kernel "<i>which</i> of my 50,000 sockets have data?" and handles only those. That is <b>I/O multiplexing</b>, and how well the kernel can answer that question decides how many connections one machine can hold. It is the mechanism under nginx, Redis, Node.js, HAProxy and every async runtime.</p>
+    <p class="lead">A chat server holds 50,000 open connections, but at any instant perhaps twenty have something to say. A thread per connection means 50,000 threads asleep in <code>read()</code>. Instead, one thread can ask the kernel "<i>which</i> of my 50,000 sockets have data?" and handle only those. That is <b>I/O multiplexing</b>.</p>
+    <p class="lead">How well the kernel answers that question decides how many connections one machine can hold. It is the mechanism under nginx, Redis, Node.js, HAProxy and every async runtime. This chapter shows why <code>select</code> and <code>poll</code> stop scaling and how <code>epoll</code> fixes them.</p>
     <ul class="objectives">
       <li>Explain blocking and non-blocking descriptors, and what <code>EAGAIN</code> means</li>
       <li>Explain why select and poll cost time proportional to the number of connections</li>
@@ -62,7 +63,12 @@
     <span class="k">if</span> (n &lt;= <span class="m">0</span>) <span class="k">break</span>;
     <span class="f">handle</span>(conn, buf, n);
 }</pre>
-  <p>It works well up to a few thousand connections. Past that, the costs of <a href="27-thread-pools.html">Chapter 27</a> take over: a stack and kernel structures per thread, and a scheduler juggling thousands of threads when a burst of traffic wakes them. In 1999 Dan Kegel named this the <b>C10K problem</b>: how should a server handle ten thousand clients at once? The answer was to stop dedicating a thread to each.</p>
+  <p>It works well up to a few thousand connections. Past that, the costs of <a href="27-thread-pools.html">Chapter 27</a> take over:</p>
+  <ul>
+    <li>a stack and kernel structures for every thread;</li>
+    <li>a scheduler juggling thousands of threads when a burst of traffic wakes them.</li>
+  </ul>
+  <p>In 1999 Dan Kegel named this the <b>C10K problem</b>: how should a server handle ten thousand clients at once? The answer was to stop dedicating a thread to each.</p>
 
   <h2>Non-blocking descriptors</h2>
   <p>A descriptor can be switched to <b>non-blocking</b> mode. Then a <code>read()</code> with nothing to read returns at once with the error <code>EAGAIN</code> ("try again later") instead of sleeping.</p>
@@ -73,7 +79,8 @@
 <span class="k">if</span> (n &lt; <span class="m">0</span> &amp;&amp; errno == <span class="m">EAGAIN</span>) {
     <span class="c">/* nothing there right now: go and do something else */</span>
 }</pre>
-  <p>Now one thread <i>can</i> serve many connections, by trying each in turn. But a loop that keeps trying 50,000 sockets, nearly all of which answer <code>EAGAIN</code>, is the busy-wait of <a href="19-condition-variables.html">Chapter 19</a> with a system call in it. The thread needs to sleep until <i>any</i> of its descriptors is ready, and then be told which. That service is called <b>readiness notification</b>.</p>
+  <p>Now one thread <i>can</i> serve many connections, by trying each in turn. But a loop that keeps trying 50,000 sockets, nearly all of which answer <code>EAGAIN</code>, is the busy-wait of <a href="19-condition-variables.html">Chapter 19</a> with a system call in it.</p>
+  <p>What the thread needs is to sleep until <i>any</i> of its descriptors is ready, and then be told which. That service is called <b>readiness notification</b>.</p>
 
   <h2>select and poll: ask about everything, every time</h2>
   <p>The original interfaces are <code>select</code> (1983) and <code>poll</code>. You hand the kernel the complete list of descriptors you care about; it sleeps until at least one is ready, and marks which.</p>
@@ -85,10 +92,17 @@
         <span class="k">if</span> (fds[i].revents &amp; <span class="m">POLLIN</span>)
             <span class="f">handle</span>(fds[i].fd);
 }</pre>
-  <p>It works, and it is still fine for a handful of descriptors. The flaw is in the shape of the interface. The kernel keeps nothing between calls, so on <i>every</i> call the full list is copied in, every descriptor on it is checked, and the program then walks the full list again to find the few that were marked. With 50,000 connections and 20 active, each trip does 50,000 units of work to deliver 20 results, and a busy server makes that trip thousands of times a second. <code>select</code> has a further limit: its bitmap is fixed at 1,024 descriptors.</p>
+  <p>It works, and it is still fine for a handful of descriptors. The flaw is in the shape of the interface. The kernel keeps nothing between calls, so on <i>every</i> call:</p>
+  <ol>
+    <li>the full list is copied into the kernel;</li>
+    <li>every descriptor on it is checked;</li>
+    <li>the program walks the full list again to find the few that were marked.</li>
+  </ol>
+  <p>With 50,000 connections and 20 active, each trip does 50,000 units of work to deliver 20 results, and a busy server makes that trip thousands of times a second.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">select has a hard limit</div><p class="mb0">Its bitmap is fixed at 1,024 descriptors.</p></div></div>
 
   <h2>epoll: tell the kernel once</h2>
-  <p>Linux's <b>epoll</b> (2002) splits the job into two. You register interest in a descriptor <i>once</i>, and the kernel remembers. Later you ask only for what has become ready.</p>
+  <p>Linux's <b>epoll</b> (2002) splits the job in two. You register interest in a descriptor <i>once</i>, and the kernel remembers. Later you ask only for what has become ready. Three calls do the work:</p>
   <ul>
     <li><code>epoll_create1()</code> makes an epoll instance, itself a descriptor.</li>
     <li><code>epoll_ctl()</code> adds, changes or removes one descriptor in its <b>interest list</b>.</li>
@@ -146,7 +160,8 @@
     <li><b>Level-triggered</b> (the default): a descriptor is reported for as long as it <i>has</i> data. If you read only part of what is there, the next <code>epoll_wait</code> reports it again. Forgiving, and exactly how <code>select</code> and <code>poll</code> behave.</li>
     <li><b>Edge-triggered</b> (<code>EPOLLET</code>): a descriptor is reported when it <i>becomes</i> ready, once. The kernel won't mention it again until more data arrives.</li>
   </ul>
-  <p>Edge-triggered mode produces fewer wake-ups, which matters when several threads share one epoll instance. It comes with a strict rule: <b>when a descriptor is reported, read until you get <code>EAGAIN</code></b>. If you take one buffer's worth and go back to waiting, the rest of the data stays in the kernel, the edge has already passed, and the connection stalls, possibly for ever if the client is itself waiting for your reply.</p>
+  <p>Edge-triggered mode produces fewer wake-ups, which matters when several threads share one epoll instance. It comes with a strict rule.</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The rule: when a descriptor is reported, read until you get <code>EAGAIN</code></div><p class="mb0">If you take one buffer's worth and go back to waiting, the rest of the data stays in the kernel, and the edge has already passed. The connection stalls, possibly for ever if the client is itself waiting for your reply.</p></div></div>
 <pre class="code"><span class="c">/* Edge-triggered: drain the socket completely each time it is reported. */</span>
 <span class="k">for</span> (;;) {
     <span class="t">ssize_t</span> len = <span class="f">read</span>(fd, buf, <span class="k">sizeof</span> buf);
@@ -180,11 +195,20 @@
     <div class="panel-foot">"Descriptors examined" counts the work the kernel does to answer each wait call: every registered descriptor for select and poll, only the ready ones for epoll. Green means "returned by the last wait call, not yet handled". Red means data is sitting in the socket and nothing will report it.</div>
   </div>
 
-  <p>Things to notice. With 100,000 idle connections, each <code>select</code> call examines 100,008 descriptors to find the one or two you clicked, and <code>epoll</code> examines one or two. In level-triggered mode, reading once is safe: whatever is left is reported again on the next call. In edge-triggered mode, read once and call wait again: the connection turns red, with 100 bytes that nobody will ever be told about unless the client happens to send more. Switch to "read until EAGAIN" and the problem can't occur.</p>
+  <p>Things to notice:</p>
+  <ul>
+    <li><b>100,000 idle connections:</b> each <code>select</code> call examines 100,008 descriptors to find the one or two you clicked; <code>epoll</code> examines one or two.</li>
+    <li><b>Level-triggered, read once:</b> safe. Whatever is left is reported again on the next call.</li>
+    <li><b>Edge-triggered, read once, then wait again:</b> the connection turns red, holding 100 bytes that nobody will ever be told about unless the client happens to send more.</li>
+    <li><b>Read until EAGAIN:</b> the problem can't occur.</li>
+  </ul>
 
   <div class="callout usecase">
     <div class="ico">🌐</div>
-    <div class="body"><div class="title">C10K: the web page that changed how servers are built</div><p>In 1999 a typical web server ran a process or a thread per connection, and hardware had just become able to serve far more clients than that design could hold. Dan Kegel collected the options on a page titled "The C10K problem", and laid out the argument that the limit was the operating system's interface, not the machine: <code>select</code> and <code>poll</code> spent their time re-examining idle connections. The page became a reference point for kernel and server developers. Within three years FreeBSD had kqueue and Linux had epoll, both built on the idea in this chapter, that the kernel should remember what you are interested in and report only changes. A generation of servers followed that used one event loop per core instead of a thread per client: nginx, written by Igor Sysoev for a busy Russian web portal and released in 2004, then lighttpd, HAProxy, memcached, Redis and Node.js. Today a single ordinary server holding a million idle connections is unremarkable, and what limits it is memory per connection, not the cost of finding out who is ready.</p></div>
+    <div class="body"><div class="title">C10K: the web page that changed how servers are built</div><p>In 1999 a typical web server ran a process or a thread per connection, and hardware had just become able to serve far more clients than that design could hold. Dan Kegel collected the options on a page titled "The C10K problem". He argued that the limit was the operating system's interface, not the machine: <code>select</code> and <code>poll</code> spent their time re-examining idle connections.</p>
+<p>The page became a reference point for kernel and server developers. Within three years FreeBSD had kqueue and Linux had epoll, both built on the idea in this chapter: the kernel should remember what you are interested in and report only changes.</p>
+<p>A generation of servers followed that used one event loop per core instead of a thread per client: nginx, written by Igor Sysoev for a busy Russian web portal and released in 2004, then lighttpd, HAProxy, memcached, Redis and Node.js.</p>
+<p class="mb0">Today a single ordinary server holding a million idle connections is unremarkable. What limits it is memory per connection, not the cost of finding out who is ready.</p></div>
   </div>
 
   <h2>What readiness can't do</h2>
@@ -206,9 +230,13 @@
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> Why is epoll faster than select for a server with many connections?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Because of how much work each call does. With <code>select</code> or <code>poll</code> the kernel has no memory of your descriptors, so every call passes the entire set in, the kernel checks every one, and then the program scans the entire set again to find which were marked ready. That is proportional to the total number of connections, on every call, even if only one is active. With epoll you register each descriptor once using <code>epoll_ctl</code>, and the kernel keeps that interest list. When data arrives on a socket, the socket adds itself to the epoll instance's ready list through a callback. <code>epoll_wait</code> just returns that list, so the work is proportional to the number of ready descriptors. For ten thousand mostly idle connections that is the difference between examining ten thousand entries and examining a handful, thousands of times a second. <code>select</code> also has a hard limit of 1,024 descriptors.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Because of how much work each call does. With <code>select</code> or <code>poll</code> the kernel has no memory of your descriptors, so every call passes the entire set in, the kernel checks every one, and then the program scans the entire set again to find which were marked ready. That is proportional to the total number of connections, on every call, even if only one is active.</p>
+<p>With epoll you register each descriptor once using <code>epoll_ctl</code>, and the kernel keeps that interest list. When data arrives on a socket, the socket adds itself to the epoll instance's ready list through a callback. <code>epoll_wait</code> just returns that list, so the work is proportional to the number of ready descriptors.</p>
+<p>For ten thousand mostly idle connections that is the difference between examining ten thousand entries and examining a handful, thousands of times a second. <code>select</code> also has a hard limit of 1,024 descriptors.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> What is the difference between level-triggered and edge-triggered epoll, and what must an edge-triggered program do?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Level-triggered reports a descriptor whenever its condition holds: while unread data remains, every <code>epoll_wait</code> returns it. Edge-triggered reports only the transition: when new data arrives on a socket, you are told once, and not again until more arrives. So with edge-triggering the program must consume everything available when notified: use non-blocking descriptors and loop on <code>read</code>, or <code>accept</code>, or <code>write</code>, until it returns <code>EAGAIN</code>. If it reads only part and returns to <code>epoll_wait</code>, the remaining bytes sit in the kernel buffer with no further notification, and the connection hangs. Edge-triggering reduces redundant wake-ups, which helps when several threads wait on one epoll instance, usually together with <code>EPOLLONESHOT</code> or <code>EPOLLEXCLUSIVE</code> so only one thread handles a given event. The price is that draining loop, and care that one very busy connection doesn't starve the others while it is being drained.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Level-triggered reports a descriptor whenever its condition holds: while unread data remains, every <code>epoll_wait</code> returns it. Edge-triggered reports only the transition: when new data arrives on a socket, you are told once, and not again until more arrives.</p>
+<p>So with edge-triggering the program must consume everything available when notified: use non-blocking descriptors and loop on <code>read</code>, or <code>accept</code>, or <code>write</code>, until it returns <code>EAGAIN</code>. If it reads only part and returns to <code>epoll_wait</code>, the remaining bytes sit in the kernel buffer with no further notification, and the connection hangs.</p>
+<p>Edge-triggering reduces redundant wake-ups, which helps when several threads wait on one epoll instance, usually together with <code>EPOLLONESHOT</code> or <code>EPOLLEXCLUSIVE</code> so only one thread handles a given event. The price is that draining loop, and care that one very busy connection doesn't starve the others while it is being drained.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->
