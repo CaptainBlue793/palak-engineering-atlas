@@ -32,7 +32,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 24</span><span class="pill">Advanced</span><span class="pill">⏱ 45 min</span></div>
     <h1>Distributed Training II: <span class="grad">Tensor, Pipeline &amp; MoE</span></h1>
-    <p class="lead"><a href="23-distributed-training-1.html">Chapter 23</a> split the <i>data</i> between GPUs. But when a single layer no longer fits on one GPU, or the network can't carry all the gradients, you have to split the <i>model</i> instead. <b>Tensor parallelism</b> cuts each matrix into pieces. <b>Pipeline parallelism</b> cuts the stack of layers. <b>Mixture-of-experts</b> cuts the <i>amount of computation</i> each token needs. Real training runs use all of them at once.</p>
+    <p class="lead"><a href="23-distributed-training-1.html">Chapter 23</a> split the <i>data</i> between GPUs. When a single layer no longer fits on one GPU, or the network can't carry all the gradients, you have to split the <i>model</i> instead.</p>
+    <p class="lead"><b>Tensor parallelism</b> cuts each matrix into pieces. <b>Pipeline parallelism</b> cuts the stack of layers. <b>Mixture-of-experts</b> cuts the <i>amount of computation</i> each token needs. Real training runs use all of them at once.</p>
     <ul class="objectives">
       <li>Split a matrix multiply across GPUs, and know where the GPUs must talk to each other</li>
       <li>Work out the pipeline's idle time (the bubble) and shrink it</li>
@@ -54,14 +55,31 @@
   </div>
 
   <h2>Tensor parallelism: split the matrices</h2>
-  <p>Why go beyond ZeRO? ZeRO-3 still has to collect a full layer's weights onto each GPU before using it, and every GPU still runs the whole model on its own slice of data. When one layer is enormous, or the network can't carry the weight traffic, you need GPUs to <i>share the work of a single layer</i>. That's what tensor parallelism does.</p>
-  <p>A linear layer <code>Y = XW</code> multiplies the input X by a weight matrix W. You can split W two ways. Split it <b>by columns</b> and each GPU produces some of the output values, complete. Split it <b>by rows</b> and each GPU produces a partial result for <i>all</i> the outputs, so the parts must be added together afterwards.</p>
-  <p>A tiny example with two GPUs. Let <code>X = [1, 2]</code> and <code>W = [[1, 2], [3, 4]]</code>. The true answer is <code>Y = [1·1 + 2·3, 1·2 + 2·4] = [7, 10]</code>.</p>
+  <p><b>Tensor parallelism</b> makes several GPUs share the work of a single layer, each holding a slice of every weight matrix. You need it when one layer is too big, or too slow to move around, for one GPU to handle alone.</p>
+  <p>Why go beyond ZeRO (Chapter 23's way of sharding weights and optimiser state across data-parallel GPUs)? Two limits remain:</p>
+  <ul>
+    <li>ZeRO-3 still has to collect a full layer's weights onto each GPU before using it.</li>
+    <li>Every GPU still runs the whole model on its own slice of data.</li>
+  </ul>
+  <p>When one layer is enormous, or the network can't carry the weight traffic, you need GPUs to <i>share the work of a single layer</i>. That's what tensor parallelism does.</p>
+  <h3>Two ways to split a matrix</h3>
+  <p>A linear layer <code>Y = XW</code> multiplies the input X by a weight matrix W. You can split W two ways:</p>
+  <ul>
+    <li><b>By columns:</b> each GPU produces some of the output values, complete.</li>
+    <li><b>By rows:</b> each GPU produces a partial result for <i>all</i> the outputs, so the parts must be added together afterwards.</li>
+  </ul>
+  <p>Here is a tiny example with two GPUs. Let <code>X = [1, 2]</code> and <code>W = [[1, 2], [3, 4]]</code>. The true answer is <code>Y = [1·1 + 2·3, 1·2 + 2·4] = [7, 10]</code>.</p>
   <ul>
     <li><b>Column split:</b> GPU 0 holds column <code>[1, 3]</code> and computes 1·1 + 2·3 = 7. GPU 1 holds column <code>[2, 4]</code> and computes 1·2 + 2·4 = 10. Each GPU has one finished output value. No talking needed.</li>
     <li><b>Row split:</b> GPU 0 holds row <code>[1, 2]</code> and the first input value (1), giving <code>[1, 2]</code>. GPU 1 holds row <code>[3, 4]</code> and the second input value (2), giving <code>[6, 8]</code>. Neither is the answer until you add them: <code>[1+6, 2+8] = [7, 10]</code>. That addition is the all-reduce.</li>
   </ul>
-  <p>Transformers alternate the two, which means the GPUs only need to exchange data once per sub-layer. The trick is that a column split leaves each GPU holding <i>some of the features</i>, which is exactly the input a row split needs. And the activation in between (GELU) works on each number separately, so each GPU can apply it to its own features without seeing the others. Each GPU also stores only 1/TP of the weights, so tensor parallelism saves memory as well as time.</p>
+  <h3>Why transformers alternate the two</h3>
+  <p>Transformers use a column split followed by a row split, so the GPUs only need to exchange data once per sub-layer. Three facts make this work:</p>
+  <ul>
+    <li>A column split leaves each GPU holding <i>some of the features</i>, which is exactly the input a row split needs.</li>
+    <li>The activation in between (GELU) works on each number separately, so each GPU can apply it to its own features without seeing the others.</li>
+    <li>Each GPU stores only 1/TP of the weights (TP is the number of GPUs sharing the layer), so tensor parallelism saves memory as well as time.</li>
+  </ul>
 
   <pre class="code"><span class="c"># MLP block, 2-way tensor parallel</span>
 W1 split by COLUMNS → each GPU computes part of the hidden activations
@@ -75,12 +93,19 @@ all-reduce          → add the partials to get the true output   ← the one co
   <div class="callout warn">
     <div class="ico">🔗</div>
     <div class="body"><div class="title">Tensor parallelism is an intra-node technique</div>
-      <p>Tensor parallelism needs an all-reduce <b>twice per transformer block</b>, so dozens of times per forward pass. Every one of them blocks progress, and there's no other work to hide them behind. Over NVLink inside a server (~400 GB/s) that's fine. Over a 25 GB/s network between servers it wrecks your speed. Hence the near-universal rule: <b>split a matrix across at most as many GPUs as there are in one server</b> (usually 2, 4 or 8).</p></div>
+      <p>Tensor parallelism needs an all-reduce <b>twice per transformer block</b>, so dozens of times per forward pass. Every one of them blocks progress, and there's no other work to hide them behind.</p>
+      <ul>
+        <li><b>Over NVLink inside a server</b> (~400 GB/s), that's fine.</li>
+        <li><b>Over a 25 GB/s network between servers</b>, it wrecks your speed.</li>
+      </ul>
+      <p class="mb0">Hence the near-universal rule: <b>split a matrix across at most as many GPUs as there are in one server</b> (usually 2, 4 or 8).</p></div>
   </div>
 
   <h2>Pipeline parallelism: split the layers</h2>
+  <p><b>Pipeline parallelism</b> gives each GPU a consecutive group of layers instead of a slice of every layer. It needs far less communication than tensor parallelism, so it can cross the slower links between servers.</p>
   <p>Put layers 1–8 on GPU 0, layers 9–16 on GPU 1, and so on. Each group of layers is a <b>stage</b>. Data flows forward from stage to stage, and gradients flow back.</p>
-  <p>The problem is obvious: while stage 0 works on the first batch, stages 1–3 have nothing to do. That idle time is called the <b>bubble</b>. The fix is to keep the pipeline fed, like an assembly line: split the batch into <b>micro-batches</b> and send them in one after another, so every stage always has something to work on.</p>
+  <p>The problem is obvious: while stage 0 works on the first batch, stages 1–3 have nothing to do. That idle time is called the <b>bubble</b>.</p>
+  <p>The fix is to keep the pipeline fed, like an assembly line. Split the batch into <b>micro-batches</b> and send them in one after another, so every stage always has something to work on.</p>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Pipeline schedule &amp; bubble</span><span class="p-tag">Interactive</span></div>
@@ -102,20 +127,48 @@ all-reduce          → add the partials to get the true output   ← the one co
   <div class="callout tip">
     <div class="ico">📐</div>
     <div class="body"><div class="title">The bubble formula</div>
-      <p><code>bubble fraction = (stages − 1) / (micro_batches + stages − 1)</code>. Where does it come from? Count time slots for the forward pass. The first micro-batch needs S slots to get through S stages, and each of the other M−1 micro-batches finishes one slot later, so the whole forward pass takes M + S − 1 slots. Each stage is busy for only M of them.</p>
-      <p>The other S − 1 slots are idle, while it waits for work to arrive at the start or for the others to finish at the end. The backward pass has the same shape, so the fraction holds for the whole step. With 4 stages and 4 micro-batches you waste 3/7 ≈ 43% of the time. With 4 stages and 32 micro-batches, only 8.6%. The rule of thumb: use <b>at least 4 micro-batches per stage</b>.</p>
-      <p>The catch is memory. Every micro-batch still moving through the pipeline has to keep its intermediate values (activations) for the backward pass. That's exactly what <b>1F1B</b> scheduling fixes: each stage does one forward, then one backward, starting backward passes as early as possible so fewer activations are held at once.</p>
-      <p>Why not just use 1,000 micro-batches? The global batch is usually fixed by the learning-rate plan. More micro-batches means each one is smaller, and very small matrix multiplies leave the GPU underused. So you pick enough micro-batches to shrink the bubble, while keeping each one large enough to keep the GPU busy.</p></div>
+      <pre class="code">bubble fraction = (stages − 1) / (micro_batches + stages − 1)</pre>
+      <p>Where does it come from? Count time slots for the forward pass, with S stages and M micro-batches:</p>
+      <ul>
+        <li>The first micro-batch needs S slots to get through S stages.</li>
+        <li>Each of the other M − 1 micro-batches finishes one slot later, so the whole forward pass takes M + S − 1 slots.</li>
+        <li>Each stage is busy for only M of them. It sits idle for the other S − 1, waiting for work to arrive at the start or for the others to finish at the end.</li>
+        <li>The backward pass has the same shape, so the fraction holds for the whole step.</li>
+      </ul>
+      <p>Two examples:</p>
+      <ul>
+        <li><b>4 stages, 4 micro-batches:</b> you waste 3/7 ≈ 43% of the time.</li>
+        <li><b>4 stages, 32 micro-batches:</b> you waste only 8.6%.</li>
+      </ul>
+      <p>The rule of thumb: use <b>at least 4 micro-batches per stage</b>.</p>
+      <p>The catch is memory. Every micro-batch still moving through the pipeline has to keep its intermediate values (activations) for the backward pass. That's exactly what <b>1F1B</b> (one forward, one backward) scheduling fixes. Each stage does one forward, then one backward, starting backward passes as early as possible so fewer activations are held at once.</p>
+      <p>Why not just use 1,000 micro-batches? The global batch is usually fixed by the learning-rate plan, so more micro-batches means each one is smaller. Very small matrix multiplies leave the GPU underused. So you pick enough micro-batches to shrink the bubble, while keeping each one large enough to keep the GPU busy.</p></div>
   </div>
 
   <h2>Sequence and context parallelism</h2>
   <p>With very long contexts, even a <i>single</i> sequence's activations stop fitting on one GPU. <b>Sequence parallelism</b> splits along the tokens: each GPU holds one part of the sequence.</p>
-  <p>Attention normally compares every token with every other token, which would need a full T×T table of scores (T is the sequence length). Instead, the GPUs pass blocks of keys and values around a ring, so each GPU only ever computes a slice of that table. This is called <b>ring attention</b>. It works alongside tensor parallelism, and it's how models are trained on contexts of 100k tokens and more.</p>
+  <p>Attention normally compares every token with every other token, which would need a full T×T table of scores (T is the sequence length). Instead, the GPUs pass blocks of keys and values around a ring, so each GPU only ever computes a slice of that table. This is called <b>ring attention</b>.</p>
+  <p>Ring attention works alongside tensor parallelism. It's how models are trained on contexts of 100k tokens and more.</p>
 
   <h2>3D parallelism: composing the dimensions</h2>
   <p>The biggest training runs use all of these at once. The skill is matching each one to the hardware, so the kind of parallelism that talks the most sits on the fastest link.</p>
-  <p>The sizes multiply: <code>total GPUs = TP × PP × DP</code>. For example, 512 GPUs could be TP = 8 (one server), PP = 8 (eight servers in a chain) and DP = 8 (eight copies of that 64-GPU chain). Each GPU then holds 1/64 of the model's weights, and each of the 8 copies processes its own slice of the global batch.</p>
-  <p>Why does pipeline traffic count as “small”? Compare the sizes. At a stage boundary, one GPU sends one micro-batch's activations: say 4 sequences × 4,096 tokens × a hidden size of 8,192 × 2 bytes ≈ 0.27 GB. The data-parallel gradient all-reduce for a 70B model is about 2 × 140 GB of traffic per GPU per step. The pipeline sends a small amount to one neighbour; data parallelism sends a lot, but only once per step and overlapped. Tensor parallelism sends activation-sized messages but very often, and with nothing to hide behind. That difference in pattern is what decides where each one goes.</p>
+  <p>The sizes multiply:</p>
+  <pre class="code">total GPUs = TP × PP × DP</pre>
+  <p>For example, 512 GPUs could be laid out as:</p>
+  <ul>
+    <li><b>TP = 8:</b> one server.</li>
+    <li><b>PP = 8:</b> eight servers in a chain.</li>
+    <li><b>DP = 8:</b> eight copies of that 64-GPU chain.</li>
+  </ul>
+  <p>Each GPU then holds 1/64 of the model's weights, and each of the 8 copies processes its own slice of the global batch.</p>
+  <h3>Why pipeline traffic counts as “small”</h3>
+  <p>Compare the sizes of what each kind of parallelism sends:</p>
+  <ul>
+    <li><b>Pipeline:</b> at a stage boundary, one GPU sends one micro-batch's activations. Say 4 sequences × 4,096 tokens × a hidden size of 8,192 × 2 bytes ≈ 0.27 GB, to one neighbour.</li>
+    <li><b>Data parallelism:</b> the gradient all-reduce for a 70B model is about 2 × 140 GB of traffic per GPU per step. That's a lot, but only once per step and overlapped with compute.</li>
+    <li><b>Tensor parallelism:</b> activation-sized messages, but very often, and with nothing to hide behind.</li>
+  </ul>
+  <p>That difference in pattern is what decides where each one goes.</p>
 
   <div class="table-wrap">
     <table class="t">
@@ -143,10 +196,28 @@ all-reduce          → add the partials to get the true output   ← the one co
 
   <h2>Mixture of Experts: more parameters, same compute</h2>
   <p>In some blocks, replace the single MLP with N copies of it, called <b>experts</b>, plus a small <b>router</b> that picks which experts each <i>token</i> goes to (usually the best 1 or 2, hence “top-k”).</p>
-  <p>The total number of parameters grows N times, but each token only uses k of the experts. So the model holds much more knowledge while the work done per token stays about the same. It's like a company hiring specialists: more expertise available, but each question still only goes to one or two people.</p>
-  <p>A worked example. Suppose each expert MLP has 1B parameters and a block has 8 experts with top-2 routing. That block's MLP holds 8B parameters, but each token only runs through 2B of them. The router itself is tiny: a small linear layer that gives each expert a score for this token, followed by a softmax. The token is sent to the top 2 experts, and their outputs are mixed using those scores as weights.</p>
-  <p><b>Capacity factor, with numbers.</b> A batch has 1,024 tokens and 8 experts with top-2 routing, so there are 2,048 token-to-expert assignments. A perfectly even split is 256 per expert. A capacity factor of 1.25 gives each expert 1.25 × 256 = 320 slots. If the router sends 400 tokens to one popular expert, 80 of them don't fit and are dropped (they skip that MLP and pass through on the residual connection). A higher capacity factor drops fewer tokens but reserves more memory and compute for slots that may sit empty.</p>
-  <p><b>When to choose MoE over a dense model:</b> when training compute is your main limit and you can afford the memory to serve all the experts. When serving memory is the limit, such as a model that must run on a single GPU, a dense model of the same memory size is usually the better choice.</p>
+  <p>The total number of parameters grows N times, but each token only uses k of the experts. So the model holds much more knowledge while the work done per token stays about the same.</p>
+  <p>It's like a company hiring specialists: more expertise available, but each question still only goes to one or two people.</p>
+  <h3>A worked example</h3>
+  <p>Suppose each expert MLP has 1B parameters and a block has 8 experts with top-2 routing:</p>
+  <ul>
+    <li>That block's MLP holds 8B parameters, but each token only runs through 2B of them.</li>
+    <li>The router itself is tiny: a small linear layer that gives each expert a score for this token, followed by a softmax.</li>
+    <li>The token is sent to the top 2 experts, and their outputs are mixed using those scores as weights.</li>
+  </ul>
+  <h3>Capacity factor, with numbers</h3>
+  <p>The <b>capacity factor</b> sets how many tokens each expert may take, as a multiple of a perfectly even share. Take a batch of 1,024 tokens, with 8 experts and top-2 routing:</p>
+  <ul>
+    <li>There are 2,048 token-to-expert assignments, so a perfectly even split is 256 per expert.</li>
+    <li>A capacity factor of 1.25 gives each expert 1.25 × 256 = 320 slots.</li>
+    <li>If the router sends 400 tokens to one popular expert, 80 of them don't fit and are dropped. They skip that MLP and pass through on the residual connection.</li>
+  </ul>
+  <p>A higher capacity factor drops fewer tokens, but reserves more memory and compute for slots that may sit empty.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: MoE or dense?</div>
+    <ul class="mb0">
+      <li><b>Choose MoE</b> when training compute is your main limit and you can afford the memory to serve all the experts.</li>
+      <li><b>Choose a dense model</b> of the same memory size when serving memory is the limit, such as a model that must run on a single GPU.</li>
+    </ul></div></div>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Expert routing and load balance</span><span class="p-tag">Interactive</span></div>
@@ -170,7 +241,12 @@ all-reduce          → add the partials to get the true output   ← the one co
     <div class="ico">⚖️</div>
     <div class="body"><div class="title">Routers collapse without help</div>
       <p>Left alone, a router finds that sending everything to the two experts that are already good lowers the loss fastest. The other experts never get any tokens, so they never learn. This is called <b>router collapse</b>.</p>
-      <p>Every MoE implementation adds an <b>auxiliary load-balancing loss</b>: an extra penalty when the tokens are spread unevenly. It also sets a <b>capacity factor</b>, a limit on how many tokens one expert may take. Tokens over the limit are dropped or passed through unchanged. Watch the per-expert token counts during training the way you watch the loss curve. Collapse is the classic MoE failure.</p></div>
+      <p>Every MoE implementation adds two safeguards:</p>
+      <ul>
+        <li>An <b>auxiliary load-balancing loss</b>: an extra penalty when the tokens are spread unevenly.</li>
+        <li>A <b>capacity factor</b>: a limit on how many tokens one expert may take. Tokens over the limit are dropped or passed through unchanged.</li>
+      </ul>
+      <p class="mb0">Watch the per-expert token counts during training the way you watch the loss curve. Collapse is the classic MoE failure.</p></div>
   </div>
 
   <div class="table-wrap">
@@ -186,7 +262,7 @@ all-reduce          → add the partials to get the true output   ← the one co
     </table>
   </div>
 
-    <div class="callout usecase"><div class="ico">🔀</div><div class="body"><div class="title">Real-world use case: Mixtral 8x7B (2023)</div><p>Mistral AI's Mixtral 8x7B replaced each transformer block's single feed-forward network with eight expert networks and a router that sends every token to the top two. The model has about 47 billion parameters in total, but only about 13 billion are used for any one token, so each token costs roughly what a 13B dense model costs while the model can store far more knowledge. Mistral reported that it matched or beat much larger dense models of the time on most benchmarks. The systems catch is the one in this chapter: all 47B parameters must still sit in GPU memory, and expert routing adds all-to-all communication when experts live on different GPUs.</p></div></div>
+    <div class="callout usecase"><div class="ico">🔀</div><div class="body"><div class="title">Real-world use case: Mixtral 8x7B (2023)</div><p>Mistral AI's Mixtral 8x7B replaced each transformer block's single feed-forward network with eight expert networks and a router that sends every token to the top two.</p><p>The model has about 47 billion parameters in total, but only about 13 billion are used for any one token. So each token costs roughly what a 13B dense model costs, while the model can store far more knowledge. Mistral reported that it matched or beat much larger dense models of the time on most benchmarks.</p><p>The systems catch is the one in this chapter: all 47B parameters must still sit in GPU memory, and expert routing adds all-to-all communication when experts live on different GPUs.</p></div></div>
 
 <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
     <ul class="mb0">
@@ -200,16 +276,21 @@ all-reduce          → add the partials to get the true output   ← the one co
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Warm-up:</b> Why is tensor parallelism kept within a node while pipeline parallelism crosses nodes?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>They communicate in opposite ways. Tensor parallelism all-reduces the full activation tensor twice per transformer block: frequent, sensitive to delay, and everything waits for it with no other work to hide it behind. Pipeline parallelism only sends activations between neighbouring stages, a handful of direct transfers per micro-batch, so it copes fine with slower, higher-delay links. That's why tensor parallelism goes on NVLink inside a server, and pipeline parallelism takes the slow hops between servers. Data parallelism sits outermost, because its single all-reduce per step can overlap with the backward pass.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>They communicate in opposite ways. Tensor parallelism all-reduces the full activation tensor twice per transformer block. That's frequent and sensitive to delay, and everything waits for it with no other work to hide it behind.</p><p>Pipeline parallelism only sends activations between neighbouring stages, a handful of direct transfers per micro-batch, so it copes fine with slower, higher-delay links.</p><p class="mb0">That's why tensor parallelism goes on NVLink inside a server, and pipeline parallelism takes the slow hops between servers. Data parallelism sits outermost, because its single all-reduce per step can overlap with the backward pass.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> You're given 512 GPUs for a 200B-parameter model. Sketch the layout.</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Start from memory. 200B parameters in mixed precision, including optimizer state, is about 16 bytes each, so ~3.2 TB. The model has to be split up no matter what. My layout:
-      <ul class="mb0">
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Start from memory. 200B parameters in mixed precision, including optimiser state, is about 16 bytes each, so ~3.2 TB. The model has to be split up no matter what.</p><p>My layout:</p>
+      <ul>
         <li><b>TP=8</b> inside each server, so the frequent all-reduces run on NVLink.</li>
         <li><b>PP=8</b> across servers, sized so each stage's layers plus activations fit. That gives a model-parallel group of 64 GPUs holding one copy of the model.</li>
-        <li><b>DP=8</b> for the rest, with FSDP or ZeRO-1 inside each data-parallel group to shard the optimizer state.</li>
+        <li><b>DP=8</b> for the rest, with FSDP or ZeRO-1 inside each data-parallel group to shard the optimiser state.</li>
         <li>At least 32 micro-batches, to keep the pipeline bubble near 10%. Activation checkpointing on. Sequence parallelism too, if the context is long.</li>
       </ul>
-      Then I'd check the plan instead of trusting it: measure MFU (how much of the GPUs' peak compute I'm actually using), check that stages are balanced (the first and last also carry the embeddings and the output layer), and confirm the global batch and learning-rate schedule still match what the scaling-law work assumed.</div></details>
+      <p>Then I'd check the plan instead of trusting it:</p>
+      <ul class="mb0">
+        <li>Measure MFU (how much of the GPUs' peak compute I'm actually using).</li>
+        <li>Check that stages are balanced: the first and last also carry the embeddings and the output layer.</li>
+        <li>Confirm the global batch and learning-rate schedule still match what the scaling-law work assumed.</li>
+      </ul></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->
