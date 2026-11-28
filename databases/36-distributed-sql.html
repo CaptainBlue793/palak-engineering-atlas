@@ -38,8 +38,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 36</span><span class="pill">Advanced</span><span class="pill">⏱ 50 min</span></div>
     <h1>Distributed <span class="grad">SQL</span></h1>
-    <p class="lead">Sharding, as <a href="26-partitioning-sharding.html">Chapter 26</a> left it, makes a database larger by giving the application a harder job. The application has to know the shard key, route each query, do without transactions across shards, and take part in every rebalancing. For a decade the alternative was a NoSQL store that scaled easily and offered no joins and no transactions. Distributed SQL is the attempt to have both.</p>
-    <p class="lead">To the application it looks like one PostgreSQL or MySQL server, with tables, indexes, joins and serialisable transactions. Underneath, it splits its data across many machines, moves it between them and survives the loss of some of them without anyone being woken. Google's Spanner showed it could be done, and CockroachDB, YugabyteDB and TiDB are built on the same plan. This chapter covers that plan and its price.</p>
+    <p class="lead">Sharding, as <a href="26-partitioning-sharding.html">Chapter 26</a> left it, makes a database larger by giving the application a harder job: knowing the shard key, routing each query, doing without transactions across shards. For a decade the alternative was a NoSQL store that scaled easily and offered no joins and no transactions. Distributed SQL is the attempt to have both.</p>
+    <p class="lead">To the application it looks like one PostgreSQL or MySQL server. Underneath, it spreads its data across many machines and survives losing some of them. Google's Spanner showed it could be done, and CockroachDB, YugabyteDB and TiDB follow the same plan. This chapter covers that plan and its price.</p>
     <ul class="objectives">
       <li><span>Describe how a distributed SQL database divides a table into ranges, and splits and moves them</span></li>
       <li><span>Explain why each range is its own consensus group, and what that does to availability and latency</span></li>
@@ -62,8 +62,20 @@
   </div>
 
   <h2>Ranges and splits</h2>
-  <p>A distributed SQL database stores every table as sorted key-value pairs: the key is the table and its primary key, and the value is the rest of the row. Secondary indexes are more pairs, keyed by the indexed columns. That gives one enormous sorted map, kept on each machine in an LSM tree (<a href="14-lsm-trees.html">Chapter 14</a>). The map is cut into contiguous pieces called <b>ranges</b> (Spanner calls them splits, YugabyteDB tablets, TiDB regions), each covering a span of keys and holding up to a few hundred megabytes.</p>
-  <p>Ranges are the unit of everything that follows. When a range grows past its size limit, the database splits it in two at a middle key. When one machine holds more than its share, the database moves ranges off it. When a range is unusually busy, it can be split so that the load spreads. None of this involves the application, which is the difference from <a href="26-partitioning-sharding.html">Chapter 26</a>: the shards are small, numerous, and managed by the database.</p>
+  <p>A distributed SQL database cuts its data into small pieces called ranges, and manages them itself. To see how, start with how it stores a table.</p>
+  <ul>
+    <li><b>Rows</b> become sorted key-value pairs. The key is the table and its primary key; the value is the rest of the row.</li>
+    <li><b>Secondary indexes</b> are more pairs, keyed by the indexed columns.</li>
+    <li><b>The result</b> is one enormous sorted map, kept on each machine in an LSM tree (<a href="14-lsm-trees.html">Chapter 14</a>).</li>
+  </ul>
+  <p>The map is cut into contiguous pieces called <b>ranges</b>. Spanner calls them splits, YugabyteDB tablets, and TiDB regions. Each range covers a span of keys and holds up to a few hundred megabytes.</p>
+  <p>Ranges are the unit of everything that follows. The database adjusts them by itself:</p>
+  <ul>
+    <li>when a range grows past its size limit, the database splits it in two at a middle key;</li>
+    <li>when one machine holds more than its share, the database moves ranges off it;</li>
+    <li>when a range is unusually busy, it can be split so that the load spreads.</li>
+  </ul>
+  <p>None of this involves the application, which is the difference from <a href="26-partitioning-sharding.html">Chapter 26</a>: the shards are small, numerous, and managed by the database. The table compares the two approaches.</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th></th><th>Sharded PostgreSQL, by hand</th><th>Distributed SQL</th></tr></thead>
@@ -78,12 +90,27 @@
       </tbody>
     </table>
   </div>
-  <p>One thing does carry over from sharding. The primary key still decides where rows go, and since ranges are spans of sorted keys, a key that only increases, such as a timestamp or a sequence, sends every insert to the last range. That is the right-edge hot spot of <a href="13-b-trees.html">Chapter 13</a>, now on a single machine out of fifty. Distributed SQL schemas use random UUIDs or hash-prefixed keys for that reason.</p>
+  <p>One thing does carry over from sharding: the primary key still decides where rows go. Ranges are spans of sorted keys, so a key that only increases, such as a timestamp or a sequence, sends every insert to the last range. That is the right-edge hot spot of <a href="13-b-trees.html">Chapter 13</a>, now on a single machine out of fifty.</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: spread the keys</div>
+    <p class="mb0">Distributed SQL schemas use random UUIDs or hash-prefixed keys, so that inserts land across many ranges.</p>
+  </div></div>
 
   <h2>Raft for each range</h2>
-  <p>Each range is stored on several machines, usually three or five, and those replicas have to agree. They do it with a consensus algorithm, most often Raft. In brief: one replica of the range is its <b>leader</b>. Every write goes to the leader, which appends it to a log and sends it to the others. As soon as a <b>majority</b> of the replicas, counting the leader, have the entry on disk, it is committed, and the leader replies. If the leader fails, the remaining replicas elect a new one, and can only elect one that holds every committed entry.</p>
-  <p>Compare that with <a href="25-replication.html">Chapter 25</a>. Synchronous replication to one standby loses no data and stops all writes if the standby is down. Asynchronous replication keeps going and can lose recent commits on failover. A majority is the way out of that choice: with three replicas, any one may be lost with no data lost and no pause beyond the election, since the two that remain are still a majority and one of them has everything. The price is that every write waits for one other replica to confirm it, wherever that replica is.</p>
-  <p>The important design choice is that consensus runs <b>for each range separately</b>. A cluster of fifty machines doesn't hold one fifty-way vote. It runs thousands of small groups of three, each with its own leader and its own log, spread so that the machines share leaders evenly. A machine failing affects only the ranges with a replica on it, and each of those still has two.</p>
+  <p>Each range is stored on several machines, usually three or five, and those replicas have to agree on its contents. They do it with a <b>consensus algorithm</b> (a protocol that lets a group of machines agree on one sequence of changes), most often Raft. In brief:</p>
+  <ol>
+    <li>One replica of the range is its <b>leader</b>. Every write goes to the leader.</li>
+    <li>The leader appends the write to a log and sends it to the others.</li>
+    <li>As soon as a <b>majority</b> of the replicas, counting the leader, have the entry on disk, it is committed, and the leader replies.</li>
+    <li>If the leader fails, the remaining replicas elect a new one. They can only elect one that holds every committed entry.</li>
+  </ol>
+  <p>Compare that with the two choices in <a href="25-replication.html">Chapter 25</a>:</p>
+  <ul>
+    <li><b>Synchronous replication</b> to one standby loses no data, and stops all writes if the standby is down.</li>
+    <li><b>Asynchronous replication</b> keeps going, and can lose recent commits on failover.</li>
+  </ul>
+  <p>A majority is the way out of that choice. With three replicas, any one may be lost with no data lost and no pause beyond the election: the two that remain are still a majority, and one of them has everything. The price is that every write waits for one other replica to confirm it, wherever that replica is.</p>
+  <p>The important design choice is that consensus runs <b>for each range separately</b>. A cluster of fifty machines doesn't hold one fifty-way vote. It runs thousands of small groups of three, each with its own leader and its own log, spread so that the machines share leaders evenly.</p>
+  <p>A machine failing therefore affects only the ranges with a replica on it, and each of those still has two.</p>
 
   <h2>Try it: ranges, replicas and failed machines</h2>
   <p>Five machines hold one table. Every range has three replicas, and one of the three is its leader. Insert rows and watch ranges split and spread. Then fail machines, with and without giving the cluster time to repair itself.</p>
@@ -106,11 +133,21 @@
     <div class="panel-foot">A range splits when it passes 50 rows. A highlighted chip marks the replica that is its range's leader. A range is amber when one of its three replicas is on a failed machine, and red when two are. Waiting five minutes stands for the time a real cluster allows before it gives a machine up for dead and copies its ranges elsewhere.</div>
   </div>
 
-  <p>Things to notice. Inserting rows splits ranges, and the replicas spread until every machine holds about the same number, with nobody deciding where anything goes. Fail one machine: every range stays available, and the ranges it was leading elect new leaders from their other two replicas. Wait five minutes and those ranges are copied to the surviving machines, back to three replicas each, after which a second failure does no harm either. Now reset and fail two machines at once.</p>
-  <p>The ranges that had two of their three replicas on that pair have lost their majority. They can't elect a leader, can't accept a write, and can't be repaired by waiting, since changing a range's membership is itself a decision that needs a majority. The other ranges carry on normally, so the table is partly available: queries for some keys work and for others hang. Three replicas survive one failure. Surviving two at once takes five replicas, and every write then waits for two confirmations where it waited for one.</p>
+  <p>Things to notice:</p>
+  <ul>
+    <li><b>Inserting rows</b> splits ranges, and the replicas spread until every machine holds about the same number, with nobody deciding where anything goes.</li>
+    <li><b>Fail one machine:</b> every range stays available. The ranges it was leading elect new leaders from their other two replicas.</li>
+    <li><b>Wait five minutes</b> and those ranges are copied to the surviving machines, back to three replicas each. After that, a second failure does no harm either.</li>
+    <li><b>Reset and fail two machines at once.</b> The ranges that had two of their three replicas on that pair have lost their majority.</li>
+  </ul>
+  <p>Those ranges can't elect a leader and can't accept a write. Waiting doesn't repair them either, since changing a range's membership is itself a decision that needs a majority. The other ranges carry on normally, so the table is partly available: queries for some keys work and queries for others hang.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Replicas set how many failures you survive</div>
+    <p class="mb0">Three replicas survive one failure. Surviving two at once takes five replicas, and every write then waits for two confirmations where it waited for one.</p>
+  </div></div>
 
   <h2>Distributed transactions</h2>
-  <p>A write to one row is one Raft write in one range. A transaction that changes rows in two ranges needs something more, since each range commits independently and the transaction must be all or nothing. The underlying method is two-phase commit, with each participant made reliable by its own Raft group. The figure shows CockroachDB's version.</p>
+  <p>A write to one row is one Raft write in one range. A transaction that changes rows in two ranges needs something more: each range commits independently, and the transaction must be all or nothing.</p>
+  <p>The underlying method is <b>two-phase commit</b> (first every participant prepares, then one decision commits them all), with each participant made reliable by its own Raft group. The figure shows CockroachDB's version.</p>
   <figure class="seq" data-actors="Client|Gateway node|Range A leader|Range B leader">
     <ol>
       <li data-m="0>1">BEGIN; UPDATE accounts … WHERE id = 17<small>any node can be the gateway. It finds that row 17 is in range A</small></li>
@@ -125,10 +162,21 @@
     </ol>
     <figcaption><b>A transaction across two ranges.</b> The intents are the prepare phase. The transaction record, stored and replicated like any other row, is the decision, so no coordinator's memory has to survive a crash.</figcaption>
   </figure>
-  <p>An intent does the work of both a new row version (<a href="23-mvcc.html">Chapter 23</a>) and a row lock (<a href="22-two-phase-locking.html">Chapter 22</a>). The cost is plain from the figure: a transaction across ranges takes several consensus writes where a single-row write takes one, and each is a network round trip. A transaction that stays within one range can skip the protocol and commit in a single write. That is why schema design in these systems aims to keep rows that change together under a common key prefix, so that they fall in the same range.</p>
+  <p>An <b>intent</b> does the work of both a new row version (<a href="23-mvcc.html">Chapter 23</a>) and a row lock (<a href="22-two-phase-locking.html">Chapter 22</a>).</p>
+  <p>The cost is plain from the figure. A transaction across ranges takes several consensus writes where a single-row write takes one, and each is a network round trip. A transaction that stays within one range can skip the protocol and commit in a single write.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: keep rows that change together in one range</div>
+    <p class="mb0">Schema design in these systems aims to keep rows that change together under a common key prefix, so that they fall in the same range and commit in one write.</p>
+  </div></div>
 
   <h2>Clock skew and TrueTime</h2>
-  <p>MVCC needs to order transactions. On one server that is easy: a counter hands out transaction IDs (<a href="23-mvcc.html">Chapter 23</a>). Across fifty machines there is no shared counter, and the obvious substitute, each machine's clock, is wrong by a different amount on each. Suppose a transaction commits on a machine whose clock is 100 ms fast, and a moment later a second transaction starts on a machine whose clock is correct. The second has the lower timestamp, so under MVCC it doesn't see the first, although the first had already finished and told its client so. That is a stale read, and it breaks the promise that a database behaves like one machine.</p>
+  <p>MVCC needs to order transactions. On one server that is easy: a counter hands out transaction IDs (<a href="23-mvcc.html">Chapter 23</a>). Across fifty machines there is no shared counter, and the obvious substitute, each machine's clock, is wrong by a different amount on each.</p>
+  <p>Here is what goes wrong:</p>
+  <ol>
+    <li>A transaction commits on a machine whose clock is 100 ms fast, and tells its client so.</li>
+    <li>A moment later, a second transaction starts on a machine whose clock is correct.</li>
+    <li>The second has the lower timestamp, so under MVCC it doesn't see the first, although the first had already finished.</li>
+  </ol>
+  <p>That is a <b>stale read</b>, and it breaks the promise that a database behaves like one machine. The table shows three ways of avoiding it.</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>Approach</th><th>How it orders transactions</th><th>The price</th></tr></thead>
@@ -139,10 +187,30 @@
       </tbody>
     </table>
   </div>
-  <p>Spanner's commit wait is worth understanding, since it shows what the clocks are for. If the uncertainty is 4 ms, a transaction waits about that long after choosing its timestamp. By the time its client hears "committed", every clock in the system reads later than that timestamp, so any transaction that starts afterwards must get a higher one and will see the result. The smaller the uncertainty, the shorter the wait, which is why Google spent money on clocks. The systems on ordinary clocks can't wait out half a second on every commit, so they wait only when a read actually runs into an ambiguous value.</p>
+  <p>Spanner's <b>commit wait</b> is worth understanding, since it shows what the clocks are for. Suppose the clock uncertainty is 4 ms:</p>
+  <ol>
+    <li>a transaction chooses its timestamp, then waits about 4 ms;</li>
+    <li>by the time its client hears "committed", every clock in the system reads later than that timestamp;</li>
+    <li>so any transaction that starts afterwards must get a higher timestamp, and will see the result.</li>
+  </ol>
+  <p>The smaller the uncertainty, the shorter the wait, which is why Google spent money on clocks. The systems on ordinary clocks can't wait out half a second on every commit, so they wait only when a read actually runs into an ambiguous value.</p>
 
   <h2>When to choose distributed SQL</h2>
-  <p>The benefits are real: writes that scale past one machine, automatic failover with no lost commits, and regions that can be added or lost. So are the costs. Every write pays for consensus, a millisecond or two within one data centre and tens of milliseconds between regions. Queries that a single server answers from memory become fan-outs across machines. Compatibility with PostgreSQL or MySQL is good and incomplete: some extensions, some isolation behaviour, and some performance habits differ. And the operational model is new to most teams.</p>
+  <p>Distributed SQL is worth its costs only when one server can't do the job. Weigh both sides.</p>
+  <p>The benefits are real:</p>
+  <ul>
+    <li>writes that scale past one machine;</li>
+    <li>automatic failover with no lost commits;</li>
+    <li>regions that can be added or lost.</li>
+  </ul>
+  <p>So are the costs:</p>
+  <ul>
+    <li><b>Consensus on every write:</b> a millisecond or two within one data centre, and tens of milliseconds between regions.</li>
+    <li><b>Fan-out:</b> queries that a single server answers from memory become fan-outs across machines.</li>
+    <li><b>Compatibility:</b> good but incomplete. Some PostgreSQL or MySQL extensions, some isolation behaviour, and some performance habits differ.</li>
+    <li><b>Operations:</b> the operational model is new to most teams.</li>
+  </ul>
+  <p>The table suggests a reasonable choice for common situations.</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>Situation</th><th>Reasonable choice</th></tr></thead>
@@ -160,7 +228,21 @@
 
   <div class="callout usecase">
     <div class="ico">🛰️</div>
-    <div class="body"><div class="title">Spanner and F1: Google's advertising business leaves sharded MySQL</div><p>Google's advertising system, the source of most of the company's revenue, ran for years on MySQL that had been sharded by hand, by customer. It worked, and it was painful in the way <a href="26-partitioning-sharding.html">Chapter 26</a> describes. As customers grew, shards filled and had to be split, and the Spanner paper, published in 2012, records that the last such resharding took over two years of intense effort. Transactions and indexes across shards weren't available, so application code grew its own substitutes. Failover of a shard's primary was a manual procedure in which recent commits could be lost. The engineers considered the NoSQL systems Google already had and rejected them: a billing system couldn't be built on eventual consistency, and they needed SQL. What they built was F1, a SQL layer, on top of Spanner, which supplied the ranges, the consensus group for each range, the transactions across them and the TrueTime clocks described above. The data was replicated synchronously across five data centres on both coasts of the United States. The F1 paper is candid about the cost. A commit took 50 to 150 milliseconds, far slower than MySQL, since every one waited for data centres thousands of kilometres apart. The team accepted that and changed the application to suit: reads were batched and run in parallel, rows that belonged together were stored interleaved under their parent's key so that they shared a range, and work was restructured to make fewer, larger commits. In exchange, resharding stopped being a project, a data centre could be lost without anyone noticing, and the application's developers got transactions and indexes that worked across all the data. Every open-source distributed SQL database since then is a version of this design made to run without Google's clocks.</p></div>
+    <div class="body"><div class="title">Spanner and F1: Google's advertising business leaves sharded MySQL</div><p>Google's advertising system, the source of most of the company's revenue, ran for years on MySQL that had been sharded by hand, by customer. It worked, and it was painful in the way <a href="26-partitioning-sharding.html">Chapter 26</a> describes:</p>
+    <ul>
+      <li>As customers grew, shards filled and had to be split. The Spanner paper, published in 2012, records that the last such resharding took over two years of intense effort.</li>
+      <li>Transactions and indexes across shards weren't available, so application code grew its own substitutes.</li>
+      <li>Failover of a shard's primary was a manual procedure in which recent commits could be lost.</li>
+    </ul>
+    <p>The engineers considered the NoSQL systems Google already had and rejected them: a billing system couldn't be built on eventual consistency, and they needed SQL. What they built was F1, a SQL layer, on top of Spanner. Spanner supplied the ranges, the consensus group for each range, the transactions across them and the TrueTime clocks described above. The data was replicated synchronously across five data centres on both coasts of the United States.</p>
+    <p>The F1 paper is candid about the cost. A commit took 50 to 150 milliseconds, far slower than MySQL, since every one waited for data centres thousands of kilometres apart. The team accepted that and changed the application to suit:</p>
+    <ul>
+      <li>reads were batched and run in parallel;</li>
+      <li>rows that belonged together were stored interleaved under their parent's key, so that they shared a range;</li>
+      <li>work was restructured to make fewer, larger commits.</li>
+    </ul>
+    <p>In exchange, resharding stopped being a project, a data centre could be lost without anyone noticing, and the application's developers got transactions and indexes that worked across all the data.</p>
+    <p class="mb0">Every open-source distributed SQL database since then is a version of this design, made to run without Google's clocks.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -175,9 +257,9 @@
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> How does a database like CockroachDB or Spanner differ from a sharded PostgreSQL setup?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Both spread data over many machines, but who manages it differs. With manual sharding, the application chooses a shard key and routes queries; each shard is an independent PostgreSQL with its own replicas and failover; there are no transactions or joins across shards unless you build them; and rebalancing is a migration project. A distributed SQL database does all of that inside. It stores tables as a sorted key-value space, cuts it automatically into small ranges, keeps three or five replicas of each range in a Raft group, and splits and moves ranges as data and load change. Any node accepts any query and routes it. Transactions across ranges are ordinary transactions, implemented with two-phase commit over the Raft groups, and failover is automatic with no lost commits, since a write is only acknowledged once a majority has it. The costs are that every write takes a network round trip to a quorum, cross-range transactions take several, some PostgreSQL features are missing, and correctness leans on clock synchronisation. So it buys operational simplicity and stronger guarantees at scale, in exchange for latency and maturity.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Both spread data over many machines, but who manages it differs. With manual sharding, the application chooses a shard key and routes queries. Each shard is an independent PostgreSQL with its own replicas and failover. There are no transactions or joins across shards unless you build them, and rebalancing is a migration project.</p><p>A distributed SQL database does all of that inside. It stores tables as a sorted key-value space, cuts it automatically into small ranges, keeps three or five replicas of each range in a Raft group, and splits and moves ranges as data and load change. Any node accepts any query and routes it. Transactions across ranges are ordinary transactions, implemented with two-phase commit over the Raft groups. Failover is automatic with no lost commits, since a write is only acknowledged once a majority has it.</p><p>The costs are that every write takes a network round trip to a quorum, cross-range transactions take several, some PostgreSQL features are missing, and correctness leans on clock synchronisation. So it buys operational simplicity and stronger guarantees at scale, in exchange for latency and maturity.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Why does Spanner need TrueTime? What goes wrong with ordinary clocks?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Spanner uses MVCC with timestamps, and it promises external consistency: if transaction A commits before transaction B starts, in real time, then B sees A's effects, even if they ran on different machines on different continents. That requires commit timestamps to respect real-time order. With ordinary clocks, machine X might be 50 ms ahead of machine Y; A commits on X at X's time 100, then B starts on Y at Y's time 60, and B reads a snapshot from before A, a stale read after A was acknowledged. A central timestamp service fixes it but adds a round trip and doesn't work well globally. TrueTime instead exposes the uncertainty: TT.now() returns an interval guaranteed to contain true time, kept to a few milliseconds by GPS and atomic clocks in each data centre. On commit, Spanner picks a timestamp no earlier than the interval's upper bound and then waits until TT says that timestamp has definitely passed, the commit wait, before acknowledging. After that, any transaction starting anywhere must get a later timestamp. So the cost is a wait of roughly the uncertainty on each commit, which is why the hardware matters. Systems without it, such as CockroachDB, use hybrid logical clocks with an assumed maximum offset: a read that encounters a value in its uncertainty window restarts at a higher timestamp. That gives serialisable isolation and avoids stale reads as long as skew stays within the bound, and nodes that drift too far remove themselves.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Spanner uses MVCC with timestamps, and it promises external consistency: if transaction A commits before transaction B starts, in real time, then B sees A's effects, even if they ran on different machines on different continents. That requires commit timestamps to respect real-time order.</p><p>With ordinary clocks, machine X might be 50 ms ahead of machine Y. A commits on X at X's time 100, then B starts on Y at Y's time 60, and B reads a snapshot from before A: a stale read after A was acknowledged. A central timestamp service fixes it, but adds a round trip and doesn't work well globally.</p><p>TrueTime instead exposes the uncertainty. TT.now() returns an interval guaranteed to contain true time, kept to a few milliseconds by GPS and atomic clocks in each data centre. On commit, Spanner picks a timestamp no earlier than the interval's upper bound, then waits until TT says that timestamp has definitely passed (the commit wait) before acknowledging. After that, any transaction starting anywhere must get a later timestamp. The cost is a wait of roughly the uncertainty on each commit, which is why the hardware matters.</p><p>Systems without it, such as CockroachDB, use hybrid logical clocks with an assumed maximum offset: a read that encounters a value in its uncertainty window restarts at a higher timestamp. That gives serialisable isolation and avoids stale reads as long as skew stays within the bound, and nodes that drift too far remove themselves.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->
