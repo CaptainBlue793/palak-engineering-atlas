@@ -39,8 +39,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 31</span><span class="pill">Advanced</span><span class="pill">⏱ 45 min</span></div>
     <h1>Coordination Services: <span class="grad">ZooKeeper &amp; etcd</span></h1>
-    <p class="lead">Most distributed systems contain a few small questions on which everyone must agree. Which node is the leader at present? Which nodes are alive? Who may run the nightly job? What is the current configuration? Each is a few bytes of data, and each needs the full strength of consensus behind it, since two nodes that disagree about who leads is the split brain of <a href="13-leader-election.html">Chapter 13</a>. Implementing Paxos or Raft inside every application that has such a question would be a poor use of anyone's time, and a rich source of bugs.</p>
-    <p class="lead">So the industry settled on doing it once: a small, separate service, replicated across three or five machines by a consensus protocol, that stores tiny pieces of data with strong guarantees and offers a few building blocks on top. Google's Chubby was the first to be described, in 2006. ZooKeeper followed from Yahoo, and etcd from CoreOS, and one or the other now sits beneath Kafka, HBase, Kubernetes and a great many systems that never mention it. This chapter covers what such a service stores, the three ideas it adds to a key–value store, the recipes built from them, and why it should be used sparingly.</p>
+    <p class="lead">Most distributed systems contain a few small questions on which everyone must agree, such as who leads. Each is a few bytes of data, and each needs the full strength of consensus behind it. Building Paxos or Raft into every application would waste time and breed bugs.</p>
+    <p class="lead">A coordination service does it once: a small consensus-replicated store with a few building blocks on top. This chapter covers what ZooKeeper and etcd store, the three ideas they add to a key–value store, the recipes built from them, and why to use them sparingly.</p>
     <ul class="objectives">
       <li><span>Say what a coordination service is for, and what it guarantees</span></li>
       <li><span>Compare ZooKeeper's tree of znodes with etcd's revisioned key space</span></li>
@@ -64,7 +64,21 @@
   </div>
 
   <h2>What they store</h2>
-  <p>Both are small databases, held in memory and logged to disk on every node, in which every write passes through a consensus protocol: ZooKeeper's own, called Zab, or Raft in etcd. A write is acknowledged once a majority has it, so the service survives the loss of a minority of its nodes and never returns two different answers about the same write. The data is meant to be small: configuration, names, pointers, a few kilobytes per entry and at most a few gigabytes in all.</p>
+  <p>The questions a coordination service answers are small but critical:</p>
+  <ul>
+    <li>Which node is the leader at present?</li>
+    <li>Which nodes are alive?</li>
+    <li>Who may run the nightly job?</li>
+    <li>What is the current configuration?</li>
+  </ul>
+  <p>Two nodes that disagree about who leads is the split brain of <a href="13-leader-election.html">Chapter 13</a>. So the industry settled on a small, separate service, replicated across three or five machines by a consensus protocol. Google's Chubby was the first to be described, in 2006. ZooKeeper followed from Yahoo, and etcd from CoreOS, and one or the other now sits beneath Kafka, HBase, Kubernetes and a great many systems that never mention it.</p>
+  <h3>Small databases behind consensus</h3>
+  <p>Both are small databases, held in memory and logged to disk on every node. Every write passes through a consensus protocol: ZooKeeper's own, called Zab, or Raft in etcd.</p>
+  <ul>
+    <li>A write is acknowledged once a majority has it, so the service survives the loss of a minority of its nodes.</li>
+    <li>It never returns two different answers about the same write.</li>
+    <li>The data is meant to be small: configuration, names, pointers, a few kilobytes per entry and at most a few gigabytes in all.</li>
+  </ul>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th></th><th>ZooKeeper</th><th>etcd</th></tr></thead>
@@ -79,27 +93,64 @@
       </tbody>
     </table>
   </div>
-  <p>A consistent key–value store alone would not be worth a chapter. What makes these services useful for coordination is three additions, each of which turns up in both. The first is a write that succeeds only if nobody else got there first. The second is a way to be told when something changes. The third is data that exists only while its owner is alive.</p>
-  <p>The first is the smallest and the most important. "Create this key, failing if it exists" is an election in one call: many clients try, the service orders the attempts through its log, and exactly one succeeds. Everything else in this chapter is a refinement of that.</p>
+  <h3>Three additions</h3>
+  <p>A consistent key–value store alone would not be worth a chapter. What makes these services useful for coordination is three additions, each of which turns up in both:</p>
+  <ol>
+    <li><b>A conditional write:</b> one that succeeds only if nobody else got there first.</li>
+    <li><b>Watches:</b> a way to be told when something changes.</li>
+    <li><b>Ephemeral data:</b> data that exists only while its owner is alive.</li>
+  </ol>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">An election in one call</div>
+    <p class="mb0">The first addition is the smallest and the most important. "Create this key, failing if it exists" is an election in one call: many clients try, the service orders the attempts through its log, and exactly one succeeds. Everything else in this chapter is a refinement of that.</p>
+  </div></div>
 
   <h2>Watches</h2>
-  <p>A client that needs to know when the leader changes could ask every second. That is slow to notice and wasteful with ten thousand clients. A <b>watch</b> reverses it: the client reads a value and asks, in the same call, to be told when it next changes. The service keeps the request and pushes a notification.</p>
+  <p>A <b>watch</b> is a request to be told when a value changes. The client reads a value and asks, in the same call, to be told when it next changes. The service keeps the request and pushes a notification.</p>
+  <p>The alternative is polling. A client that needs to know when the leader changes could ask every second, but that is slow to notice and wasteful with ten thousand clients.</p>
   <p>The two services differ here, in a way that shapes how clients are written.</p>
   <ul>
-    <li><b>ZooKeeper's classic watch fires once.</b> It says "this znode changed" and no more: not the new value, and nothing about any later change. The client reads again and, in the same call, sets a new watch. Changes between the notification and the re-read are folded together, so the client always ends with the <i>latest</i> state and isn't told of every state in between. That suits "who is the leader now" exactly, and doesn't suit keeping a full history.</li>
+    <li><b>ZooKeeper's classic watch fires once.</b> It says "this znode changed" and no more: not the new value, and nothing about any later change. The client reads again and, in the same call, sets a new watch. Changes between the notification and the re-read are folded together. So the client always ends with the <i>latest</i> state, and isn't told of every state in between. That suits "who is the leader now" exactly, and doesn't suit keeping a full history.</li>
     <li><b>etcd's watch is a stream.</b> The client names a revision and receives every change after it, in order, each with its new value. If the connection breaks it resumes from the last revision it saw, and misses nothing, provided that revision hasn't been compacted away. Kubernetes is built on this, as <a href="44-case-etcd-kubernetes.html">Chapter 44</a> describes.</li>
   </ul>
-  <p>Both give one ordering promise that the recipes rely on: a client is told of a change before it can read the changed data. It never sees the new state and then hears that it is about to arrive.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">The ordering promise the recipes rely on</div>
+    <p class="mb0">Both services promise that a client is told of a change before it can read the changed data. It never sees the new state and then hears that it is about to arrive.</p>
+  </div></div>
 
   <h2>Ephemeral nodes and leases</h2>
-  <p>The third addition answers "who is alive?" without a separate failure detector. A ZooKeeper client holds a <b>session</b> with the service, kept open by heartbeats. A znode created as <b>ephemeral</b> belongs to that session. If the client exits, or crashes, or is cut off for longer than the session timeout, the service ends the session and deletes every ephemeral node it owned. The deletion goes through the consensus log like any other write, so all observers see it at the same point in the order of events.</p>
-  <p>So the <i>existence</i> of a node means "its creator was alive within the last session timeout". A worker registers by creating <code>/workers/worker-17</code> as ephemeral. The list of live workers is the list of children, and anyone watching the parent learns of a death without asking. etcd does the same with a <b>lease</b>: a client is granted one with a time to live, attaches keys to it, and renews it periodically. When renewals stop, the lease expires and its keys go.</p>
-  <p>The timeout is a choice between two errors, as in <a href="05-failure-detectors.html">Chapter 5</a>. Short, and a long garbage-collection pause is taken for a death. Long, and a real death goes unnoticed for that long while its lock is held by nobody. And one limit can't be tuned away: the service decides that a session has expired, on its own clock, and the client may not know. A client that was merely paused wakes up still believing that it holds whatever its ephemeral node stood for. The panel below produces this, and <a href="32-leases-fencing.html">Chapter 32</a> is about what to do.</p>
+  <p>The third addition answers "who is alive?" without a separate failure detector. A ZooKeeper client holds a <b>session</b> with the service, kept open by heartbeats. A znode created as <b>ephemeral</b> belongs to that session.</p>
+  <p>The service ends the session and deletes every ephemeral node it owned when the client:</p>
+  <ul>
+    <li>exits;</li>
+    <li>crashes;</li>
+    <li>is cut off for longer than the session timeout.</li>
+  </ul>
+  <p>The deletion goes through the consensus log like any other write, so all observers see it at the same point in the order of events.</p>
+  <h3>Existence means alive</h3>
+  <p>So the <i>existence</i> of a node means "its creator was alive within the last session timeout". A worker registers by creating <code>/workers/worker-17</code> as ephemeral. The list of live workers is the list of children, and anyone watching the parent learns of a death without asking.</p>
+  <p>etcd does the same with a <b>lease</b>. A client is granted one with a time to live, attaches keys to it, and renews it periodically. When renewals stop, the lease expires and its keys go.</p>
+  <h3>Choosing the timeout</h3>
+  <p>The timeout is a choice between two errors, as in <a href="05-failure-detectors.html">Chapter 5</a>:</p>
+  <ul>
+    <li><b>Too short:</b> a long garbage-collection pause is taken for a death.</li>
+    <li><b>Too long:</b> a real death goes unnoticed for that long, while its lock is held by nobody.</li>
+  </ul>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The client may not know its session has expired</div>
+    <p class="mb0">One limit can't be tuned away. The service decides that a session has expired, on its own clock, and the client may not know. A client that was merely paused wakes up still believing that it holds whatever its ephemeral node stood for. The panel below produces this, and <a href="32-leases-fencing.html">Chapter 32</a> is about what to do.</p>
+  </div></div>
 
   <h2>Lock and election recipes</h2>
   <p>A <b>recipe</b> is a known-good way of combining these parts. The lock and the leader election are the same recipe: the leader is whoever holds a lock that is never released voluntarily.</p>
-  <p><b>The obvious version.</b> Every contender tries to create the same ephemeral node, <code>/lock</code>. One succeeds and holds the lock. The rest watch that node, and when it is deleted they all try again. It is correct, and it has the <b>herd effect</b>: with a thousand waiters, each release sends a thousand notifications and causes a thousand create attempts, of which 999 fail.</p>
-  <p><b>The standard version</b> forms a queue. ZooKeeper can append an increasing number to a new node's name, a <i>sequential</i> node.</p>
+  <h3>The obvious version</h3>
+  <ol>
+    <li>Every contender tries to create the same ephemeral node, <code>/lock</code>.</li>
+    <li>One succeeds and holds the lock.</li>
+    <li>The rest watch that node, and when it is deleted they all try again.</li>
+  </ol>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The herd effect</div>
+    <p class="mb0">The obvious version is correct, and it has the <b>herd effect</b>. With a thousand waiters, each release sends a thousand notifications and causes a thousand create attempts, of which 999 fail.</p>
+  </div></div>
+  <h3>The standard version</h3>
+  <p>The standard version forms a queue. ZooKeeper can append an increasing number to a new node's name, a <i>sequential</i> node.</p>
   <figure class="seq" data-actors="ZooKeeper|Client A|Client B|Client C">
     <ol>
       <li data-m="1>0">create an ephemeral, sequential node under /lock</li>
@@ -135,7 +186,17 @@ latch.<span class="f">start</span>();
 zk.<span class="f">getConnectionStateListenable</span>().<span class="f">addListener</span>((client, state) -&gt; {
 	<span class="k">if</span> (state == <span class="t">ConnectionState</span>.SUSPENDED || state == <span class="t">ConnectionState</span>.LOST) <span class="f">stopScheduling</span>();   <span class="c">// can't prove I still lead</span>
 });</pre>
-  <p>The check-then-watch in the loop is safe only because of the ordering promise above and because <code>checkExists</code> sets the watch and reports existence in one step. etcd's version is the same idea in its own terms: each contender writes a key under a prefix, attached to its lease, the holder is the key with the lowest creation revision, and each waiter watches the key created just before its own.</p>
+  <p>The check-then-watch in the loop is safe for two reasons:</p>
+  <ul>
+    <li>the ordering promise above;</li>
+    <li><code>checkExists</code> sets the watch and reports existence in one step.</li>
+  </ul>
+  <p>etcd's version is the same idea in its own terms:</p>
+  <ul>
+    <li>each contender writes a key under a prefix, attached to its lease;</li>
+    <li>the holder is the key with the lowest creation revision;</li>
+    <li>each waiter watches the key created just before its own.</li>
+  </ul>
 
   <h2>Try it: five clients and one lock</h2>
   <p>Five clients contend for one lock through a ZooKeeper-like service. Let them join, release, crash or freeze, and let session timeouts pass.</p>
@@ -158,9 +219,24 @@ zk.<span class="f">getConnectionStateListenable</span>().<span class="f">addList
     <div class="panel-foot">The dashed box is what the service stores: the lock's children, lowest number first. A crashed or frozen client's node stays until its session times out, as it would in a real deployment. "Believes it holds the lock" is the client's own view, and it can differ from the service's.</div>
   </div>
 
-  <p>Things to notice. Press the first preset under each setting. Five clients join, and A, the holder, releases. When every waiter watches the holder's node, the service sends four notifications. B takes the lock, and C, D and E wake, list the children, find they aren't first, and set new watches: three wake-ups of the four did nothing. When each watches only the node ahead of its own there is one notification, to B. Now crash C, in the middle of the queue, and let its session time out. Under the queue recipe D is told, since C's node was the one it watched. D looks again, finds B's node ahead of it, and watches that. The lock doesn't move.</p>
-  <p>Crash a holder and look at the gap that follows. The service still lists its node, and the lock belongs to a client that no longer exists, until you press "Session timeout passes". That wait is the session timeout, and every failover built this way pays it.</p>
-  <p>The second preset is the important one. A holds the lock and freezes. Its session expires, its node is deleted, and B is notified and takes the lock, all correctly. Then A unfreezes and carries on, since nothing has told it otherwise. The service says B holds the lock. A and B each believe they do. Both followed the recipe exactly and the service made no mistake. It happens under either watch setting. In a test of 8,000 random actions on each, an expired session was the only way a client ever came to be wrong about holding the lock.</p>
+  <p><b>Things to notice.</b> Press the first preset under each setting. Five clients join, and A, the holder, releases.</p>
+  <ul>
+    <li><b>Every waiter watches the holder's node:</b> the service sends four notifications. B takes the lock, and C, D and E wake, list the children, find they aren't first, and set new watches. Three of the four wake-ups did nothing.</li>
+    <li><b>Each waiter watches only the node ahead of its own:</b> there is one notification, to B.</li>
+  </ul>
+  <p>Now crash C, in the middle of the queue, and let its session time out. Under the queue recipe D is told, since C's node was the one it watched. D looks again, finds B's node ahead of it, and watches that. The lock doesn't move.</p>
+  <p>Crash a holder and look at the gap that follows. Until you press "Session timeout passes", the service still lists the holder's node, so the lock belongs to a client that no longer exists. That wait is the session timeout, and every failover built this way pays it.</p>
+  <p>The second preset is the important one. It runs in four steps:</p>
+  <ol>
+    <li>A holds the lock and freezes.</li>
+    <li>A's session expires and its node is deleted.</li>
+    <li>B is notified and takes the lock. So far, everything is correct.</li>
+    <li>A unfreezes and carries on, since nothing has told it otherwise.</li>
+  </ol>
+  <p>The service says B holds the lock, but A and B each believe they do. Both followed the recipe exactly and the service made no mistake. It happens under either watch setting.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Expired sessions are the one way in</div>
+    <p>In a test of 8,000 random actions under each setting, an expired session was the only way a client ever came to be wrong about holding the lock.</p>
+  </div></div>
 
   <h2>When not to use them</h2>
   <p>A coordination service is consistent, and available as long as a majority of its nodes can talk. The price is that every write is a consensus round forced to disk on several machines, and the whole dataset is kept in memory. That fits its purpose and little else.</p>
@@ -175,7 +251,27 @@ zk.<span class="f">getConnectionStateListenable</span>().<span class="f">addList
 
   <div class="callout usecase">
     <div class="ico">🎮</div>
-    <div class="body"><div class="title">Use case: Roblox, 73 hours, and one Consul cluster</div><p>On 28 October 2021 the game platform Roblox, with about fifty million daily players, went down and stayed down for 73 hours. The company's account of it is a study in what this chapter's last section means. Roblox ran its services on its own machines, scheduled by Nomad, with secrets from Vault and service discovery from Consul, HashiCorp's coordination service, which like etcd keeps a Raft-replicated key–value store with sessions, locks and health checks. Nomad and Vault kept their own state in Consul as well. So one Consul cluster was beneath everything: without it no service could find another, nothing could be scheduled and no secret could be read. That afternoon the cluster's leader began taking seconds to commit a write that normally took milliseconds. Two causes were eventually found. Some months earlier the team had turned on a newer Consul feature, streaming, a more efficient way of serving watches. Under Roblox's unusually heavy mix of reads and writes it concentrated contention on a single internal channel and blocked writes on the leader. Separately, the embedded store holding Consul's Raft log, BoltDB, kept a list of free pages in a way that became very slow to maintain once the log file had grown to several gigabytes with most of its pages free. Each write to the log then took far longer than it should. Finding either was slow for a reason worth remembering: Roblox's monitoring and dashboards located their own backends through Consul, so the tools for seeing the problem were casualties of it. Replacing the machines with faster ones and restoring from a snapshot each failed to help, since the cause was in the software's behaviour under that load. Once streaming was turned off and the cluster was stable, a further day went on bringing the site back gradually, since caches were empty and letting every player in at once would have overloaded it again. The changes Roblox listed afterwards are the advice above made concrete. Split what had been one cluster into several by purpose. Remove the monitoring system's dependence on the system it monitors. And make services able to keep running on what they already know when coordination is unavailable.</p></div>
+    <div class="body"><div class="title">Use case: Roblox, 73 hours, and one Consul cluster</div><p>On 28 October 2021 the game platform Roblox, with about fifty million daily players, went down and stayed down for 73 hours. The company's account of it is a study in what this chapter's last section means.</p>
+      <p><b>The set-up.</b> Roblox ran its services on its own machines:</p>
+      <ul>
+        <li>scheduled by <b>Nomad</b>;</li>
+        <li>with secrets from <b>Vault</b>;</li>
+        <li>with service discovery from <b>Consul</b>, HashiCorp's coordination service, which like etcd keeps a Raft-replicated key–value store with sessions, locks and health checks.</li>
+      </ul>
+      <p>Nomad and Vault kept their own state in Consul as well. So one Consul cluster was beneath everything: without it no service could find another, nothing could be scheduled and no secret could be read.</p>
+      <p><b>The failure.</b> That afternoon the cluster's leader began taking seconds to commit a write that normally took milliseconds. Two causes were eventually found:</p>
+      <ul>
+        <li><b>Streaming.</b> Some months earlier the team had turned on a newer Consul feature, streaming, a more efficient way of serving watches. Under Roblox's unusually heavy mix of reads and writes, it concentrated contention on a single internal channel and blocked writes on the leader.</li>
+        <li><b>BoltDB.</b> Separately, the embedded store holding Consul's Raft log, BoltDB, kept a list of free pages in a way that became very slow to maintain. That happened once the log file had grown to several gigabytes with most of its pages free. Each write to the log then took far longer than it should.</li>
+      </ul>
+      <p><b>Why it took so long.</b> Finding either cause was slow for a reason worth remembering: Roblox's monitoring and dashboards located their own backends through Consul, so the tools for seeing the problem were casualties of it. Replacing the machines with faster ones and restoring from a snapshot each failed to help, since the cause was in the software's behaviour under that load.</p>
+      <p>Once streaming was turned off and the cluster was stable, a further day went on bringing the site back gradually. Caches were empty, and letting every player in at once would have overloaded it again.</p>
+      <p><b>The lessons.</b> The changes Roblox listed afterwards are the advice above made concrete:</p>
+      <ul class="mb0">
+        <li>split what had been one cluster into several, by purpose;</li>
+        <li>remove the monitoring system's dependence on the system it monitors;</li>
+        <li>make services able to keep running on what they already know when coordination is unavailable.</li>
+      </ul></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -191,9 +287,31 @@ zk.<span class="f">getConnectionStateListenable</span>().<span class="f">addList
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> What is ZooKeeper, or etcd, and what is it used for?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>It is a small, strongly consistent, highly available data store that other distributed systems use for coordination. It runs on three or five servers that replicate every write through a consensus protocol, Zab for ZooKeeper, Raft for etcd, so it keeps working if a minority fail and never gives conflicting answers. On top of a key–value store it adds three things. Conditional writes, such as create-if-absent or compare-and-set, so exactly one of several competing clients wins. Watches, so clients are notified of changes instead of polling. And data tied to a client's liveness: ephemeral nodes in ZooKeeper or keys attached to a lease in etcd, which disappear automatically when the client's session expires. With those you build leader election, distributed locks, group membership, service discovery and shared configuration. Kafka used ZooKeeper for controller election and metadata; Kubernetes stores all cluster state in etcd. It is for small amounts of critical metadata, not for application data or high write rates.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>It is a small, strongly consistent, highly available data store that other distributed systems use for coordination. It runs on three or five servers that replicate every write through a consensus protocol (Zab for ZooKeeper, Raft for etcd). So it keeps working if a minority fail, and it never gives conflicting answers.</p>
+      <p>On top of a key–value store it adds three things:</p>
+      <ul>
+        <li><b>Conditional writes,</b> such as create-if-absent or compare-and-set, so exactly one of several competing clients wins.</li>
+        <li><b>Watches,</b> so clients are notified of changes instead of polling.</li>
+        <li><b>Data tied to a client's liveness:</b> ephemeral nodes in ZooKeeper, or keys attached to a lease in etcd, which disappear automatically when the client's session expires.</li>
+      </ul>
+      <p>With those you build leader election, distributed locks, group membership, service discovery and shared configuration. Kafka used ZooKeeper for controller election and metadata; Kubernetes stores all cluster state in etcd. It is for small amounts of critical metadata, not for application data or high write rates.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Implement leader election with ZooKeeper. What can go wrong?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Each candidate creates an ephemeral sequential znode under an election path, getting a name with an increasing sequence number. Each then lists the children; the one with the lowest number is the leader. A candidate that isn't lowest sets a watch on the node immediately before its own, not on the leader's node, and waits. When that predecessor disappears, it re-lists: if it is now lowest, it leads; otherwise it watches its new predecessor. Because nodes are ephemeral, a leader that crashes or is partitioned loses its node when its session times out, and the next in line is notified. Watching only the predecessor avoids the herd effect, where every candidate is woken on every change. What can go wrong. First, detection delay: the old leader's node persists for the session timeout, so there is a window with no working leader; a short timeout shrinks it but causes false failovers on GC pauses. Second, and more serious, two leaders: if the leader's process is paused, by GC or a VM stall, longer than the session timeout, ZooKeeper expires the session and a new leader is elected, but the old one resumes still believing it is leader until it next hears from ZooKeeper. So leadership from ZooKeeper is not enough to guarantee mutual exclusion; the resources the leader writes to must reject stale leaders, using a fencing token such as the znode's creation zxid or an epoch number. Third, connection state: on a SUSPENDED event the client doesn't know whether its session will survive, so a careful leader stops acting until reconnected. Fourth, operational: the election path is on a shared cluster, so load from other users affects failover. I would use Curator's LeaderLatch or LeaderSelector rather than write it myself.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>The recipe has four steps:</p>
+      <ol>
+        <li>Each candidate creates an ephemeral sequential znode under an election path, getting a name with an increasing sequence number.</li>
+        <li>Each then lists the children. The one with the lowest number is the leader.</li>
+        <li>A candidate that isn't lowest sets a watch on the node immediately before its own, not on the leader's node, and waits.</li>
+        <li>When that predecessor disappears, the candidate lists the children again. If it is now lowest, it leads; otherwise it watches its new predecessor.</li>
+      </ol>
+      <p>Because the nodes are ephemeral, a leader that crashes or is partitioned loses its node when its session times out, and the next in line is notified. Watching only the predecessor avoids the herd effect, where every candidate is woken on every change.</p>
+      <p>What can go wrong:</p>
+      <ul>
+        <li><b>Detection delay.</b> The old leader's node persists for the session timeout, so there is a window with no working leader. A short timeout shrinks it but causes false failovers on GC pauses.</li>
+        <li><b>Two leaders, the more serious problem.</b> Suppose the leader's process is paused, by GC or a VM stall, for longer than the session timeout. ZooKeeper expires the session and a new leader is elected, but the old one resumes still believing it is leader until it next hears from ZooKeeper. So leadership from ZooKeeper is not enough to guarantee mutual exclusion. The resources the leader writes to must reject stale leaders, using a fencing token such as the znode's creation zxid (ZooKeeper's transaction id) or an epoch number.</li>
+        <li><b>Connection state.</b> On a SUSPENDED event the client doesn't know whether its session will survive, so a careful leader stops acting until it has reconnected.</li>
+        <li><b>Operational.</b> The election path is on a shared cluster, so load from other users affects failover.</li>
+      </ul>
+      <p>I would use Curator's LeaderLatch or LeaderSelector rather than write it myself.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->
