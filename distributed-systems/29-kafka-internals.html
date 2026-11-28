@@ -41,8 +41,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 29</span><span class="pill">Advanced</span><span class="pill">⏱ 55 min</span></div>
     <h1>Distributed Logs: <span class="grad">Kafka Internals</span></h1>
-    <p class="lead">The replicated log has been at the centre of this course since <a href="15-state-machine-replication.html">Chapter 15</a>: an ordered, append-only sequence of records that several machines agree on. Raft uses one internally, to keep a state machine's replicas in step. Apache Kafka takes the same structure and makes it the product. Applications append records to a log and other applications read from it, each at its own pace and from its own position, and the log keeps everything for days whether or not it has been read.</p>
-    <p class="lead">That design carries a large share of the world's event data, and a single cluster may handle millions of records a second. This chapter is about how. It covers how a topic is split so that it can exceed one machine, and how each piece is replicated and what "committed" means. It covers which settings decide whether an acknowledged record can be lost, how a group of consumers divides the work, and how the cluster keeps track of itself. <a href="28-delivery-semantics.html">Chapter 28</a> covered the delivery guarantees built on top, and <a href="43-case-kafka.html">Chapter 43</a> tells the story of the design.</p>
+    <p class="lead">The replicated log, an ordered, append-only sequence of records that several machines agree on, has been central since <a href="15-state-machine-replication.html">Chapter 15</a>. Raft uses one internally. Apache Kafka makes it the product: applications append records, others read at their own pace, and the log keeps everything for days.</p>
+    <p class="lead">A single Kafka cluster may handle millions of records a second. This chapter shows how: partitioning, replication, the settings that decide whether an acknowledged record can be lost, consumer groups, and how the cluster tracks itself.</p>
     <ul class="objectives">
       <li><span>Describe a topic as partitions, segments and offsets, and say what ordering Kafka does and doesn't give</span></li>
       <li><span>Explain the in-sync replica set, the high watermark, and when a record is committed</span></li>
@@ -61,24 +61,55 @@
         <li><b>Offsets, and at-least-once consumption</b>: <a href="28-delivery-semantics.html">Chapter 28</a>.</li>
         <li><b>Sequential disk I/O and the page cache</b>, which explain Kafka's speed: the <a href="../os/31-page-cache-fsync.html">OS course</a>.</li>
       </ul>
+      <p class="mb0"><a href="28-delivery-semantics.html">Chapter 28</a> covered the delivery guarantees built on top of Kafka, and <a href="43-case-kafka.html">Chapter 43</a> tells the story of the design.</p>
     </div>
   </div>
 
   <h2>Topics and partitions</h2>
-  <p>A <b>topic</b> is a named stream of records: <code>payments</code>, <code>page-views</code>. A topic is divided into <b>partitions</b>, and the partition is the real unit of everything that follows. Each partition is one append-only log. A record appended to it gets the next <b>offset</b>, a number that never changes and is never reused. Readers ask for "partition 3 from offset 1,205,117" and receive records in offset order.</p>
-  <p>The producer chooses the partition. With a key, the default is a hash of the key modulo the number of partitions, so every record with the same key lands in the same partition, in the order sent. Without a key, records are spread evenly. Three consequences follow, and most Kafka design questions come back to them.</p>
+  <p>A <b>topic</b> is a named stream of records: <code>payments</code>, <code>page-views</code>. A topic is divided into <b>partitions</b>, and the partition is the real unit of everything that follows.</p>
+  <p>Each partition is one append-only log. A record appended to it gets the next <b>offset</b>, a number that never changes and is never reused. Readers ask for "partition 3 from offset 1,205,117" and receive records in offset order.</p>
+  <p>The producer chooses the partition:</p>
+  <ul>
+    <li><b>With a key:</b> the default is a hash of the key modulo the number of partitions, so every record with the same key lands in the same partition, in the order sent.</li>
+    <li><b>Without a key:</b> records are spread evenly.</li>
+  </ul>
+  <p>Three consequences follow, and most Kafka design questions come back to them.</p>
   <ul>
     <li><b>Order is per partition.</b> All events for account 77 are in order, if the account number is the key. There is no order between partitions, and so none across a whole topic.</li>
     <li><b>The partition count is the limit on parallelism.</b> Within a group, one partition is read by one consumer, so a topic with 12 partitions supports at most 12 consumers working at once.</li>
     <li><b>Changing the count remaps keys.</b> It is hash-mod-N from <a href="19-consistent-hashing.html">Chapter 19</a>: add partitions and existing keys move, and their order across the change is lost. So the count is chosen generously at the start.</li>
   </ul>
-  <p>On disk a partition is a directory of <b>segment</b> files, a gigabyte each by default, with a small index beside each mapping offsets to file positions. Only the newest segment is written, always at the end. Old segments are deleted whole when they pass the retention limit, seven days by default, or are <b>compacted</b>, which keeps the latest record for each key and discards the rest.</p>
-  <p>Appending to the end of a file and reading it forwards are the two things disks and operating systems do fastest: the kernel's page cache holds recent data, and records go from cache to network socket without being copied through the broker's own memory. Together with batching and compressing records at the producer, that is where the throughput comes from. Nothing in the read path depends on whether a record has been consumed, and that is why a new consumer can start a week back and replay.</p>
+  <h3>On disk</h3>
+  <p>On disk a partition is a directory of <b>segment</b> files, a gigabyte each by default, with a small index beside each mapping offsets to file positions. Only the newest segment is written, always at the end. An old segment leaves in one of two ways:</p>
+  <ul>
+    <li><b>Deleted</b> whole when it passes the retention limit, seven days by default;</li>
+    <li><b>Compacted</b>, which keeps the latest record for each key and discards the rest.</li>
+  </ul>
+  <h3>Where the speed comes from</h3>
+  <p>Appending to the end of a file and reading it forwards are the two things disks and operating systems do fastest. Kafka's throughput comes from three sources:</p>
+  <ul>
+    <li>the kernel's page cache holds recent data;</li>
+    <li>records go from cache to network socket without being copied through the broker's own memory;</li>
+    <li>the producer batches and compresses records.</li>
+  </ul>
+  <p>Nothing in the read path depends on whether a record has been consumed. That is why a new consumer can start a week back and replay.</p>
 
   <h2>Replication and ISR</h2>
-  <p>Each partition is stored on several brokers, the replication factor, usually three. One replica is the <b>leader</b> and takes every write. The others are <b>followers</b>, which fetch from the leader continually, exactly as a consumer would, and append what they receive.</p>
-  <p>Two positions are tracked for each partition. The <b>log end offset</b> is where a replica's own log ends. The <b>high watermark</b> is the offset up to which every in-sync replica has the data. Records below the high watermark are <b>committed</b>. Consumers are only ever shown committed records, so a consumer never reads something that a leader failure could take away.</p>
-  <p>"Every in-sync replica" is where Kafka differs from Raft. The leader maintains a list, the <b>in-sync replica set</b> or ISR, of the replicas that are keeping up, itself included. A follower that hasn't caught up to the end of the leader's log within <code>replica.lag.time.max.ms</code>, thirty seconds by default, is removed from the list. When it catches up it is put back. A record is committed when <i>all</i> current members of the ISR have it, and on a leader's failure the new leader is chosen from the ISR, any member of which is certain to have every committed record.</p>
+  <p>Each partition is stored on several brokers; the number of copies is the replication factor, usually three. One replica is the <b>leader</b> and takes every write. The others are <b>followers</b>, which fetch from the leader continually, exactly as a consumer would, and append what they receive.</p>
+  <p>Two positions are tracked for each partition:</p>
+  <ul>
+    <li>The <b>log end offset</b> is where a replica's own log ends.</li>
+    <li>The <b>high watermark</b> is the offset up to which every in-sync replica has the data. Records below it are <b>committed</b>.</li>
+  </ul>
+  <p>Consumers are only ever shown committed records, so a consumer never reads something that a leader failure could take away.</p>
+  <h3>The in-sync replica set</h3>
+  <p>"Every in-sync replica" is where Kafka differs from Raft. The leader maintains a list, the <b>in-sync replica set</b> or ISR, of the replicas that are keeping up, itself included:</p>
+  <ul>
+    <li>A follower that hasn't caught up to the end of the leader's log within <code>replica.lag.time.max.ms</code>, thirty seconds by default, is removed from the list.</li>
+    <li>When it catches up it is put back.</li>
+    <li>A record is committed when <i>all</i> current members of the ISR have it.</li>
+    <li>On a leader's failure the new leader is chosen from the ISR, any member of which is certain to have every committed record.</li>
+  </ul>
   <figure class="seq" data-actors="Producer|Leader (broker 1)|Follower (broker 2)|Follower (broker 3)">
     <ol>
       <li data-m="0>1">produce "+£10", acks=all</li>
@@ -106,7 +137,10 @@
       </tbody>
     </table>
   </div>
-  <p>The bargain is fewer copies for the same tolerance, three replicas surviving two failures where Raft would need five, in exchange for depending on a separate consensus system to hold the membership. It has one sharp edge. The ISR can shrink all the way to the leader alone, at which point "all in-sync replicas have it" means "one machine has it".</p>
+  <p>The bargain is fewer copies for the same tolerance: three replicas survive two failures where Raft would need five. In exchange, Kafka depends on a separate consensus system to hold the membership.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The ISR can shrink to one</div>
+    <p class="mb0">The ISR can shrink all the way to the leader alone. At that point "all in-sync replicas have it" means "one machine has it".</p>
+  </div></div>
 
   <h2>acks and durability</h2>
   <p>Whether an acknowledged record can be lost depends on three settings, in three different places, and they only work together.</p>
@@ -120,7 +154,15 @@
       </tbody>
     </table>
   </div>
-  <p>With <code>acks=1</code> the leader acknowledges as soon as it has the record. If it fails before a follower has fetched it, the new leader never had it, and the record is gone after the producer was told it was safe. With <code>acks=all</code> alone the edge above applies: if the ISR has shrunk to one, the write is acknowledged on one copy. <code>min.insync.replicas=2</code> closes that, by refusing the write. The standard durable set-up is therefore a replication factor of 3, <code>min.insync.replicas=2</code> and <code>acks=all</code>, which survives the loss of any one broker with no acknowledged record lost and no interruption to writes.</p>
+  <p>Each weaker setting has its own way to lose an acknowledged record:</p>
+  <ul>
+    <li><b><code>acks=1</code>:</b> the leader acknowledges as soon as it has the record. If it fails before a follower has fetched it, the new leader never had it, and the record is gone after the producer was told it was safe.</li>
+    <li><b><code>acks=all</code> alone:</b> the edge above applies. If the ISR has shrunk to one, the write is acknowledged on one copy.</li>
+    <li><b>Adding <code>min.insync.replicas=2</code></b> closes that gap, by refusing the write.</li>
+  </ul>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The standard durable set-up</div>
+    <p class="mb0">Use a replication factor of 3, <code>min.insync.replicas=2</code> and <code>acks=all</code>. It survives the loss of any one broker with no acknowledged record lost and no interruption to writes.</p>
+  </div></div>
 <pre class="code"><span class="c">// The topic: three copies, at least two of them in sync for a write to be accepted.</span>
 admin.<span class="f">createTopics</span>(<span class="t">List</span>.<span class="f">of</span>(<span class="k">new</span> <span class="t">NewTopic</span>(<span class="s">"payments"</span>, <span class="m">12</span>, (<span class="k">short</span>) <span class="m">3</span>).<span class="f">configs</span>(<span class="t">Map</span>.<span class="f">of</span>(
 		<span class="s">"min.insync.replicas"</span>, <span class="s">"2"</span>,
@@ -133,7 +175,10 @@ props.<span class="f">put</span>(<span class="s">"delivery.timeout.ms"</span>, <
 producer.<span class="f">send</span>(<span class="k">new</span> <span class="t">ProducerRecord</span>&lt;&gt;(<span class="s">"payments"</span>, accountId, json), (meta, err) -&gt; {
 	<span class="k">if</span> (err != <span class="k">null</span>) <span class="f">alertAndPark</span>(accountId, json, err);        <span class="c">// NotEnoughReplicas after two minutes: not written</span>
 });</pre>
-  <p>One more fact belongs here. By default a broker does not force each record to disk before acknowledging. It writes to the page cache and leaves flushing to the operating system. Kafka's durability comes from the record being on several machines, on the reasoning that they won't all lose power in the same second. A whole datacentre losing power at once is the case that reasoning doesn't cover.</p>
+  <p>One more fact belongs here. By default a broker does not force each record to disk before acknowledging. It writes to the page cache and leaves flushing to the operating system.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Durability comes from copies, not from disk flushes</div>
+    <p class="mb0">Kafka's durability comes from the record being on several machines, on the reasoning that they won't all lose power in the same second. A whole datacentre losing power at once is the case that reasoning doesn't cover.</p>
+  </div></div>
 
   <h2>Try it: lose an acknowledged record</h2>
   <p>One partition on three brokers. Produce records, let followers fetch or hold them back, and crash the leader. The aim is to find which settings let a record that was acknowledged disappear.</p>
@@ -164,13 +209,45 @@ producer.<span class="f">send</span>(<span class="k">new</span> <span class="t">
     <div class="panel-foot">Each box in a broker's log is one record, labelled with its number. Green boxes are below the high watermark, committed and visible to consumers. Amber ones are not yet. A dashed card is a replica outside the in-sync set. "30 s pass" stands for <code>replica.lag.time.max.ms</code>: followers that are fetching catch up, and those that aren't are dropped from the set. The two cases replay a fixed sequence under whatever settings are chosen.</div>
   </div>
 
-  <p>Things to notice. Play Case 1 under each setting of acks. Three records are replicated, two more are produced, and the leader dies before any follower has fetched them. With acks=1 both had been acknowledged, the new leader doesn't have them, and they are lost. The other two settings make no difference to that. With acks=all the same two records had not yet been acknowledged when the leader died. The producer gets an error and sends them again, and nothing that was promised is missing.</p>
-  <p>Case 2 is the one that acks=all doesn't cover alone. The followers stop fetching and are dropped, so the in-sync set is the leader. With min.insync.replicas at 1, the next two records are acknowledged on that one machine, and then it dies. If unclean election is off, the partition goes offline: no reads, no writes, and no loss, since restarting broker 1 brings every record back. If it is on, broker 2 takes over and m3 and m4 are gone, though each was acknowledged under acks=all. Now set min.insync.replicas to 2 and play it again. The two records are refused when they are sent, and there is nothing to lose.</p>
-  <p>Then use the buttons freely with acks=all, a minimum of 2 and unclean election off. Stop one follower and writes continue. Stop two and they are refused. In a test of 150 random sequences of 40 actions under those settings, no acknowledged record was lost. The same test lost acknowledged records in 115 of the 150 runs with acks=1, in 88 with acks=all, a minimum of 1 and unclean election on, and in 44 with the minimum at 2 and unclean election still on. Each of those 44 was a case where two brokers had failed and a stale third was allowed to lead.</p>
+  <p><b>Things to notice.</b> Play Case 1 under each setting of acks. Three records are replicated, two more are produced, and the leader dies before any follower has fetched them.</p>
+  <ul>
+    <li><b>acks=1:</b> both records had been acknowledged, the new leader doesn't have them, and they are lost. The other two settings make no difference to that.</li>
+    <li><b>acks=all:</b> the same two records had not yet been acknowledged when the leader died. The producer gets an error and sends them again, and nothing that was promised is missing.</li>
+  </ul>
+  <p>Case 2 is the one that acks=all doesn't cover alone. The followers stop fetching and are dropped, so the in-sync set is the leader. With min.insync.replicas at 1, the next two records are acknowledged on that one machine, and then it dies:</p>
+  <ul>
+    <li><b>Unclean election off:</b> the partition goes offline, with no reads, no writes, and no loss, since restarting broker 1 brings every record back.</li>
+    <li><b>Unclean election on:</b> broker 2 takes over, and m3 and m4 are gone, though each was acknowledged under acks=all.</li>
+  </ul>
+  <p>Now set min.insync.replicas to 2 and play it again. The two records are refused when they are sent, and there is nothing to lose.</p>
+  <p>Then use the buttons freely with acks=all, a minimum of 2 and unclean election off. Stop one follower and writes continue. Stop two and they are refused.</p>
+  <p>A test ran 150 random sequences of 40 actions under each group of settings and counted the runs that lost an acknowledged record:</p>
+  <div class="table-wrap">
+    <table class="t cmp">
+      <thead><tr><th>Settings</th><th>Runs that lost a record</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>acks=1</td><td><span class="cx bad">115 of 150</span></td><td>Leader dies before followers fetch</td></tr>
+        <tr><td>Minimum 1, unclean on</td><td><span class="cx bad">88 of 150</span></td><td>With acks=all</td></tr>
+        <tr><td>Minimum 2, unclean on</td><td><span class="cx mid">44 of 150</span></td><td>With acks=all. Each was a case where two brokers had failed and a stale third was allowed to lead</td></tr>
+        <tr><td>Minimum 2, unclean off</td><td class="best"><span class="cx good">0 of 150</span></td><td>With acks=all</td></tr>
+      </tbody>
+    </table>
+  </div>
 
   <h2>Consumer groups and rebalancing</h2>
-  <p>Consumers that share a <code>group.id</code> form a <b>consumer group</b>, and Kafka divides the topic's partitions among them so that each partition has exactly one reader in the group. That gives parallelism, and keeps per-key order, since one key is one partition is one consumer. Two different groups each receive every record, which is how one topic feeds billing, analytics and search without their knowing of each other. Each group's position in each partition, its committed offset, is itself stored in a Kafka topic, <code>__consumer_offsets</code>.</p>
-  <p>One broker acts as the group's <b>coordinator</b>. Members send it heartbeats, and it changes the assignment when membership changes: a consumer joins, leaves, or stops heartbeating for <code>session.timeout.ms</code>. There is a second, less obvious trigger. A consumer that goes longer than <code>max.poll.interval.ms</code>, five minutes by default, between calls to <code>poll</code> is presumed stuck and removed, even though its heartbeat thread is alive. Redistributing partitions is called a <b>rebalance</b>.</p>
+  <p>Consumers that share a <code>group.id</code> form a <b>consumer group</b>. Kafka divides the topic's partitions among them so that each partition has exactly one reader in the group. That gives two things:</p>
+  <ul>
+    <li><b>Parallelism:</b> the members work on different partitions at once.</li>
+    <li><b>Per-key order:</b> one key is one partition is one consumer.</li>
+  </ul>
+  <p>Two different groups each receive every record. That is how one topic feeds billing, analytics and search without their knowing of each other. Each group's position in each partition, its committed offset, is itself stored in a Kafka topic, <code>__consumer_offsets</code>.</p>
+  <h3>The coordinator and rebalances</h3>
+  <p>One broker acts as the group's <b>coordinator</b>. Members send it heartbeats, and it redistributes the partitions when membership changes. Redistributing partitions is called a <b>rebalance</b>. It is triggered when:</p>
+  <ul>
+    <li>a consumer joins or leaves;</li>
+    <li>a consumer stops heartbeating for <code>session.timeout.ms</code>;</li>
+    <li>a consumer goes longer than <code>max.poll.interval.ms</code>, five minutes by default, between calls to <code>poll</code>. This less obvious trigger presumes it stuck and removes it, even though its heartbeat thread is alive.</li>
+  </ul>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th></th><th>Eager rebalance</th><th>Cooperative rebalance</th></tr></thead>
@@ -196,16 +273,66 @@ consumer.<span class="f">subscribe</span>(<span class="t">List</span>.<span clas
 	<span class="k">for</span> (<span class="t">ConsumerRecord</span>&lt;<span class="t">String</span>, <span class="t">String</span>&gt; r : consumer.<span class="f">poll</span>(<span class="t">Duration</span>.<span class="f">ofMillis</span>(<span class="m">500</span>))) <span class="f">handle</span>(r);
 	consumer.<span class="f">commitSync</span>();                                     <span class="c">// at-least-once: handle() must be idempotent</span>
 }</pre>
-  <p>Rebalances are the commonest source of trouble in consuming applications. A partition that changes hands is re-read from its last committed offset, so whatever the old owner had processed and not committed is processed again. And a group can fall into a loop: a batch takes longer than <code>max.poll.interval.ms</code> to handle, the consumer is removed, its partitions go to another member, which gets the same slow batch and is removed in turn. The remedies are smaller batches (<code>max.poll.records</code>), a longer interval, and moving slow work off the polling thread.</p>
+  <p>Rebalances are the commonest source of trouble in consuming applications. A partition that changes hands is re-read from its last committed offset, so whatever the old owner had processed and not committed is processed again.</p>
+  <p>A group can also fall into a loop:</p>
+  <ol>
+    <li>A batch takes longer than <code>max.poll.interval.ms</code> to handle.</li>
+    <li>The consumer is removed, and its partitions go to another member.</li>
+    <li>That member gets the same slow batch and is removed in turn.</li>
+  </ol>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix for a rebalance loop</div>
+    <ul class="mb0">
+      <li>Use smaller batches (<code>max.poll.records</code>).</li>
+      <li>Set a longer interval.</li>
+      <li>Move slow work off the polling thread.</li>
+    </ul>
+  </div></div>
 
   <h2>KRaft</h2>
-  <p>Something has to hold the facts that the brokers themselves rely on: which topics exist, which broker leads each partition, who is in each ISR. That is the <b>controller</b>'s job, and since the ISR mechanism is only as safe as the record of who is in it, this metadata must be kept by real consensus.</p>
-  <p>For its first decade Kafka kept it in ZooKeeper, a separate coordination service (<a href="31-coordination-zookeeper-etcd.html">Chapter 31</a>), with one broker elected as controller to read and write it. That meant a second distributed system to run, and a slow failover. A new controller had to load the whole cluster's metadata from ZooKeeper before it could act. On a cluster with hundreds of thousands of partitions that took minutes, during which no leader could be elected anywhere.</p>
-  <p><b>KRaft</b> replaces this with a Raft implementation inside Kafka. A small group of nodes, three or five, form a controller quorum. The cluster's metadata is a log, replicated among them by Raft as in Chapters <a href="17-raft-election.html">17</a> and <a href="18-raft-log-replication.html">18</a>, and each change to the cluster is a record appended to it. Brokers follow that log too, as learners, so every broker holds the current metadata in memory, and a standby controller already has it all and takes over within seconds. KRaft was declared ready for production in Kafka 3.3 in 2022, and ZooKeeper support was removed in 4.0. So one Kafka cluster now runs two replication protocols on purpose: a majority quorum for the small, critical metadata, and the cheaper ISR scheme, which depends on it, for the data.</p>
+  <p>Something has to hold the facts that the brokers themselves rely on:</p>
+  <ul>
+    <li>which topics exist;</li>
+    <li>which broker leads each partition;</li>
+    <li>who is in each ISR.</li>
+  </ul>
+  <p>That is the <b>controller</b>'s job. The ISR mechanism is only as safe as the record of who is in it, so this metadata must be kept by real consensus.</p>
+  <h3>The ZooKeeper years</h3>
+  <p>For its first decade Kafka kept the metadata in ZooKeeper, a separate coordination service (<a href="31-coordination-zookeeper-etcd.html">Chapter 31</a>), with one broker elected as controller to read and write it. That had two costs:</p>
+  <ul>
+    <li><b>A second distributed system</b> to run.</li>
+    <li><b>A slow failover.</b> A new controller had to load the whole cluster's metadata from ZooKeeper before it could act. On a cluster with hundreds of thousands of partitions that took minutes, during which no leader could be elected anywhere.</li>
+  </ul>
+  <h3>Raft inside Kafka</h3>
+  <p><b>KRaft</b> replaces this with a Raft implementation inside Kafka:</p>
+  <ul>
+    <li>A small group of nodes, three or five, form a controller quorum.</li>
+    <li>The cluster's metadata is a log, replicated among them by Raft as in Chapters <a href="17-raft-election.html">17</a> and <a href="18-raft-log-replication.html">18</a>. Each change to the cluster is a record appended to it.</li>
+    <li>Brokers follow that log too, as learners (members that receive the log but don't vote), so every broker holds the current metadata in memory.</li>
+    <li>A standby controller already has it all, and takes over within seconds.</li>
+  </ul>
+  <p>KRaft was declared ready for production in Kafka 3.3 in 2022, and ZooKeeper support was removed in 4.0.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">Two replication protocols, on purpose</div>
+    <p class="mb0">One Kafka cluster now runs a majority quorum for the small, critical metadata, and the cheaper ISR scheme, which depends on it, for the data.</p>
+  </div></div>
 
   <div class="callout usecase">
     <div class="ico">🔬</div>
-    <div class="body"><div class="title">Use case: the Jepsen test that gave Kafka min.insync.replicas</div><p>In September 2013 Kyle Kingsbury published a test of Kafka 0.8, then in beta, in his Jepsen series, which subjects databases to network partitions and checks what they did against what they promised. The scenario he found is the panel's second case. A partition has three replicas. The network cuts the leader off from its two followers. The followers stop fetching, and after the lag timeout the leader removes them from the in-sync set, which now contains only itself. The leader is still reachable by clients and keeps accepting writes. Those writes were sent with the strongest setting available, acknowledgement from all in-sync replicas, and since the leader was the only one, each was acknowledged at once. Then the leader itself is cut off, or dies. No member of the in-sync set is left alive, and Kafka at the time did what kept the partition available: it elected one of the stale followers. Every record written since the followers fell behind was gone, although each had been acknowledged under the strongest guarantee on offer. In the published run a large share of the acknowledged writes were lost. The point of the analysis was that the ISR design lets the number of copies behind "committed" fall silently to one, and that a user had no way to forbid it. Kafka's developers had been frank that this was a known trade-off for availability, and the outcome was two settings. <code>min.insync.replicas</code>, added in version 0.8.2, lets a topic refuse writes when the in-sync set is too small, turning silent loss into a visible error. <code>unclean.leader.election.enable</code> lets a topic refuse to elect a stale replica, choosing to be unavailable instead, and from version 0.11 its default is off. Both are in the panel, and the test is why every guide to running Kafka gives the same three settings together.</p></div>
+    <div class="body"><div class="title">Use case: the Jepsen test that gave Kafka min.insync.replicas</div><p><b>The test.</b> In September 2013 Kyle Kingsbury published a test of Kafka 0.8, then in beta, in his Jepsen series. Jepsen subjects databases to network partitions and checks what they did against what they promised. The scenario he found is the panel's second case:</p>
+      <ol>
+        <li>A partition has three replicas. The network cuts the leader off from its two followers.</li>
+        <li>The followers stop fetching, and after the lag timeout the leader removes them from the in-sync set, which now contains only itself.</li>
+        <li>The leader is still reachable by clients and keeps accepting writes. They were sent with the strongest setting available, acknowledgement from all in-sync replicas, and since the leader was the only one, each was acknowledged at once.</li>
+        <li>Then the leader itself is cut off, or dies. No member of the in-sync set is left alive.</li>
+        <li>Kafka at the time did what kept the partition available: it elected one of the stale followers.</li>
+      </ol>
+      <p>Every record written since the followers fell behind was gone, although each had been acknowledged under the strongest guarantee on offer. In the published run a large share of the acknowledged writes were lost.</p>
+      <p><b>The point.</b> The ISR design lets the number of copies behind "committed" fall silently to one, and a user had no way to forbid it. Kafka's developers had been frank that this was a known trade-off for availability.</p>
+      <p><b>The outcome</b> was two settings:</p>
+      <ul>
+        <li><code>min.insync.replicas</code>, added in version 0.8.2, lets a topic refuse writes when the in-sync set is too small, turning silent loss into a visible error.</li>
+        <li><code>unclean.leader.election.enable</code> lets a topic refuse to elect a stale replica, choosing to be unavailable instead. From version 0.11 its default is off.</li>
+      </ul>
+      <p class="mb0">Both are in the panel, and the test is why every guide to running Kafka gives the same three settings together.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -221,9 +348,9 @@ consumer.<span class="f">subscribe</span>(<span class="t">List</span>.<span clas
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> How does Kafka store and replicate data?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Data is organised into topics, and each topic is split into partitions. A partition is an append-only log on disk: producers append records to the end, each record gets a sequential offset, and consumers read forward from an offset they track themselves. Records with the same key go to the same partition, so ordering is guaranteed within a partition but not across the topic. Partitions are what let a topic scale past one machine and let consumers work in parallel. Each partition is replicated to several brokers. One replica is the leader and handles all writes; followers fetch from it. The leader tracks the in-sync replica set, the followers that are fully caught up. A record is committed once all in-sync replicas have it, and the high watermark marks that point; consumers only see committed records. If the leader fails, a new one is elected from the in-sync set, so no committed record is lost. Producers choose their durability with acks: zero for none, one for the leader only, or all for every in-sync replica, and min.insync.replicas sets the fewest replicas that "all" may mean.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Data is organised into topics, and each topic is split into partitions. A partition is an append-only log on disk: producers append records to the end, each record gets a sequential offset, and consumers read forward from an offset they track themselves. Records with the same key go to the same partition, so ordering is guaranteed within a partition but not across the topic. Partitions are what let a topic scale past one machine and let consumers work in parallel.</p><p>Each partition is replicated to several brokers. One replica is the leader and handles all writes; followers fetch from it. The leader tracks the in-sync replica set, the followers that are fully caught up. A record is committed once all in-sync replicas have it, and the high watermark marks that point; consumers only see committed records. If the leader fails, a new one is elected from the in-sync set, so no committed record is lost.</p><p>Producers choose their durability with acks: zero for none, one for the leader only, or all for every in-sync replica. min.insync.replicas sets the fewest replicas that "all" may mean.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> You must not lose a single acknowledged payment event. How do you configure Kafka, and what can still go wrong?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Topic: replication factor 3 across three racks or zones, min.insync.replicas 2, unclean leader election disabled. Producer: acks=all, idempotence enabled so retries don't duplicate or reorder, a generous delivery timeout, and the send callback checked, with failed records parked somewhere durable rather than dropped. That means a record is acknowledged only when at least two brokers have it, one broker can fail without losing anything or blocking writes, and a stale replica can never be elected. If two brokers are down, writes are rejected with NotEnoughReplicas, which is the correct behaviour: unavailable, not lossy. What can still go wrong. Kafka acknowledges after writing to the page cache, not after fsync, so a correlated power loss across all in-sync replicas could lose data; spreading replicas across zones addresses it, or forcing flushes at a large throughput cost. The producer side: if the application crashes before send completes, or ignores the callback, the event was never in Kafka, so the producing service needs a transactional outbox. The consumer side: committing offsets before processing loses events on a crash, so commit after, and make processing idempotent. Retention: an event not consumed within the retention period is deleted, so lag must be monitored. And operator error, deleting a topic or shrinking retention, which no replication setting prevents; for payments I would also mirror to a second cluster or archive to object storage.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Topic: replication factor 3 across three racks or zones, min.insync.replicas 2, unclean leader election disabled. Producer: acks=all, idempotence enabled so retries don't duplicate or reorder, a generous delivery timeout, and the send callback checked, with failed records parked somewhere durable rather than dropped.</p><p>That means a record is acknowledged only when at least two brokers have it, one broker can fail without losing anything or blocking writes, and a stale replica can never be elected. If two brokers are down, writes are rejected with NotEnoughReplicas, which is the correct behaviour: unavailable, not lossy.</p><p>What can still go wrong:</p><ul><li>Kafka acknowledges after writing to the page cache, not after fsync, so a correlated power loss across all in-sync replicas could lose data. Spreading replicas across zones addresses it, or forcing flushes at a large throughput cost.</li><li>The producer side: if the application crashes before send completes, or ignores the callback, the event was never in Kafka, so the producing service needs a transactional outbox.</li><li>The consumer side: committing offsets before processing loses events on a crash, so commit after, and make processing idempotent.</li><li>Retention: an event not consumed within the retention period is deleted, so lag must be monitored.</li><li>Operator error, such as deleting a topic or shrinking retention, which no replication setting prevents. For payments I would also mirror to a second cluster or archive to object storage.</li></ul></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->
