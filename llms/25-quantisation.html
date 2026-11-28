@@ -26,8 +26,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 25</span><span class="pill">Advanced</span><span class="pill">⏱ 50 min</span></div>
     <h1><span class="grad">Quantisation</span></h1>
-    <p class="lead">A model's weights are numbers, and storing them in fewer bits makes the model smaller and, with the right kernels, faster to run. Chapter 22 used 4-bit weights to fit training into 16 GB; this chapter is about the other main use, serving a finished model, and about what is lost along the way.</p>
-    <p class="lead">Six methods were written from scratch, two taken from bitsandbytes, and all eight applied to Qwen2.5-0.5B and 1.5B. Eight bits cost nothing measurable. Four bits with one scale per row was a disaster: the 1.5B model's 3-digit addition went from 95% to 33%. Groups of 128 weights brought it back to 88%, and NF4 to 92%. The best methods by text loss were not always the best at arithmetic, and on these small models 4-bit weights saved memory but did not make decoding faster.</p>
+    <p class="lead">A model's weights are numbers. Storing them in fewer bits, called quantisation, makes the model smaller and, with the right kernels, faster to run.</p>
+    <p class="lead">Chapter 22 used 4-bit weights to fit training into 16 GB. This chapter covers the other main use, serving a finished model, and measures what is lost along the way.</p>
     <ul class="objectives">
       <li><span>Quantise weights by rounding, with per-tensor, per-channel and group scales</span></li>
       <li><span>Explain how weight and activation outliers make low bit-widths hard</span></li>
@@ -48,64 +48,171 @@
     </div>
   </div>
 
+  <div class="callout house"><div class="ico">🧪</div><div class="body"><div class="title">The experiment behind this chapter</div>
+<p>Eight quantisation methods were applied to two small models and measured for quality, memory and speed:</p>
+<ul>
+<li><b>Models:</b> Qwen2.5-0.5B and Qwen2.5-1.5B (base versions for text loss, Instruct versions for arithmetic).</li>
+<li><b>Methods:</b> six written from scratch (int8 and int4 rounding with different scales, GPTQ and a simplified AWQ) and two taken from the bitsandbytes library (int8 and NF4).</li>
+<li><b>Quality measures:</b> bits per byte on WikiText-2, and accuracy on 60 three-digit additions.</li>
+<li><b>Speed and memory:</b> measured for the bitsandbytes formats on an RTX 5070 Ti.</li>
+</ul>
+<p class="mb0">Headline results: eight bits cost nothing measurable. Four bits with one scale per row was a disaster: the 1.5B model's 3-digit addition went from 95% to 33%. Groups of 128 weights brought it back to 88%, and NF4 to 92%. The best methods by text loss were not always the best at arithmetic, and on these small models 4-bit weights saved memory but did not make decoding faster.</p>
+</div></div>
+
   <h2>Rounding weights</h2>
-  <p>The simplest quantiser is <b>round to nearest</b> (RTN). Pick a scale s, store each weight as the integer round(w / s), clamped to the range of the integer type (−127 to 127 for int8, −8 to 7 for int4), and multiply back by s when the weight is used. With a symmetric scale, s is the largest absolute weight divided by 127 or 7. All the work is in deciding which weights share a scale:</p>
+  <p>The simplest quantiser is <b>round to nearest</b> (RTN). Each weight becomes a small integer times a shared scale. It takes three steps:</p>
+  <ol>
+    <li>Pick a scale s. With a symmetric scale, s is the largest absolute weight divided by 127 (int8) or 7 (int4).</li>
+    <li>Store each weight as the integer round(w / s), clamped to the range of the integer type: −127 to 127 for int8, −8 to 7 for int4.</li>
+    <li>Multiply back by s when the weight is used.</li>
+  </ol>
+  <p>The rounding itself is trivial. All the work is in deciding which weights share a scale:</p>
 <pre class="code"><span class="k">def</span> <span class="f">rtn</span>(w, bits, group=<span class="k">None</span>):
     <span class="s">"""Round to nearest, symmetric. One scale per output row, or per group of `group` input columns."""</span>
     q = <span class="m">2</span> ** (bits - <span class="m">1</span>) - <span class="m">1</span>
     x = w.<span class="f">float</span>() <span class="k">if</span> group <span class="k">is</span> <span class="k">None</span> <span class="k">else</span> w.<span class="f">float</span>().<span class="f">reshape</span>(w.shape[<span class="m">0</span>], <span class="m">-1</span>, group)
     s = x.<span class="f">abs</span>().<span class="f">amax</span>(<span class="m">-1</span>, keepdim=<span class="k">True</span>) / q                   <span class="c"># the largest weight sets the step</span>
     <span class="k">return</span> ((x / s).<span class="f">round</span>().<span class="f">clamp</span>(-q - <span class="m">1</span>, q) * s).<span class="f">reshape</span>(w.shape)</pre>
-  <p>The quantised models here were "fake-quantised": the weights were rounded and stored back in bf16, which measures the quality of a format exactly without needing a kernel for it. Their sizes below come from the bit-widths; the bitsandbytes models really were stored in 8 and 4 bits, and their memory is measured.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The from-scratch models were "fake-quantised"</div>
+    <p>Their weights were rounded and then stored back in bf16. This measures the quality of a format exactly, without needing a low-bit kernel for it.</p>
+    <p class="mb0">So their sizes below come from the bit-widths, not from measurement. The bitsandbytes models really were stored in 8 and 4 bits, and their memory is measured.</p>
+  </div></div>
 
   <h2>Per-channel and group scales</h2>
-  <p>On one real matrix, layer 10's MLP down projection in Qwen2.5-0.5B, the relative error ‖W − Q(W)‖ / ‖W‖ showed how much the grouping matters:</p>
+  <p>A scale can be shared by a whole matrix, by one row (a per-channel scale), or by a small group of weights within a row. Smaller groups cost a few extra bits for the scales but fit each weight's neighbourhood more closely.</p>
+  <p>To see how much this matters, one real matrix was quantised four ways: layer 10's MLP down projection in Qwen2.5-0.5B. The measure is the relative error ‖W − Q(W)‖ / ‖W‖, the size of the rounding error compared with the size of the matrix.</p>
+  <ul>
+    <li><b>Per matrix:</b> one scale for the whole matrix.</li>
+    <li><b>Per row:</b> one scale per output row.</li>
+    <li><b>Groups of 128:</b> one scale per 128 weights in a row.</li>
+  </ul>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Format and scale</th><th>Bits per weight</th><th>Relative error</th></tr></thead>
     <tbody>
-      <tr><td>int8, one scale per row</td><td>8</td><td>1.4%</td></tr>
-      <tr><td>int4, one scale for the whole matrix</td><td>4</td><td><b>84%</b></td></tr>
-      <tr><td>int4, one scale per row</td><td>4</td><td>23%</td></tr>
-      <tr><td>int4, one scale per 128 weights in a row</td><td>4.125</td><td>13%</td></tr>
+      <tr><td>int8, per row</td><td>8</td><td>1.4%</td></tr>
+      <tr><td>int4, per matrix</td><td>4</td><td><b>84%</b></td></tr>
+      <tr><td>int4, per row</td><td>4</td><td>23%</td></tr>
+      <tr><td>int4, groups of 128</td><td>4.125</td><td>13%</td></tr>
     </tbody>
   </table>
-  <p>With one scale for the whole matrix, int4 lost 84% of it: the largest weight set a step so coarse that most weights rounded to zero. A scale per row cut that to 23%, and a scale per group of 128 to 13%, for an extra 16 bits per 128 weights, 0.125 bits a weight. Groups of 32 to 128 are now standard for 4-bit formats; Chapter 22's NF4 uses 64.</p>
+  </div>
+  <p>With one scale for the whole matrix, int4 lost 84% of the matrix. The largest weight set a step so coarse that most weights rounded to zero.</p>
+  <p>A scale per row cut the error to 23%, and a scale per group of 128 to 13%. The groups cost an extra 16 bits per 128 weights, which is 0.125 bits a weight.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice</div>
+    <p class="mb0">Groups of 32 to 128 weights are now standard for 4-bit formats. Chapter 22's NF4 uses 64.</p>
+  </div></div>
 
   <h2>Outliers</h2>
-  <p>The reason is outliers. In the same matrix the largest weight, 0.459, was 34 times the mean absolute weight, and the row holding the largest weight had a maximum 5.3 times that of the median row. Activations are worse. Averaged over calibration text, the inputs to layer 10's attention had one channel with a mean size of 10.1 against a median of 0.56, 18 times larger, and a handful of others far above the rest. These outlier features appear in every large transformer, in the same few channels across tokens, and they are why quantising activations to 8 bits is harder than quantising weights: one scale must cover both the giant channel and the small ones. LLM.int8 (bitsandbytes' int8) handles them by doing the outlier channels in 16 bits and the rest in int8; SmoothQuant and AWQ move the difficulty from activations into weights by scaling channels.</p>
+  <p>Grouping matters because of <b>outliers</b>: a few values far larger than the rest. The scale must stretch to cover the largest value, so every smaller value in the same group gets coarse steps.</p>
+  <h3>Weight outliers</h3>
+  <p>In the same matrix as above:</p>
+  <ul>
+    <li>The largest weight, 0.459, was 34 times the mean absolute weight.</li>
+    <li>The row holding that weight had a maximum 5.3 times that of the median row.</li>
+  </ul>
+  <h3>Activation outliers</h3>
+  <p>Activations (the inputs a layer receives at run time) are worse. Averaged over calibration text, the inputs to layer 10's attention had one channel with a mean size of 10.1, against a median of 0.56. That channel was 18 times larger than the median, and a handful of others were also far above the rest.</p>
+  <p>These outlier features appear in every large transformer, in the same few channels across tokens. They are why quantising activations to 8 bits is harder than quantising weights: one scale must cover both the giant channel and the small ones.</p>
+  <h3>How methods deal with them</h3>
+  <ul>
+    <li><b>LLM.int8</b> (bitsandbytes' int8) computes the outlier channels in 16 bits and the rest in int8.</li>
+    <li><b>SmoothQuant and AWQ</b> move the difficulty from activations into weights by scaling channels.</li>
+  </ul>
 
   <h2>GPTQ, AWQ and GGUF</h2>
-  <p><b>GPTQ</b> (2022) does not round each weight independently. It quantises a layer one input column at a time and, after rounding each column, adjusts the columns not yet quantised to cancel the error that rounding caused on real inputs. The adjustment uses the inverse of H = XᵀX, built from the layer's inputs on a little calibration text, which says how errors in one column can be offset by changes in the others. The from-scratch version here, about 15 lines, quantised the 0.5B model in 39 seconds and the 1.5B in 96, one layer at a time, each layer calibrated on the outputs of the already-quantised layers below it.</p>
-  <p><b>AWQ</b> (2023) starts from the observation that a few input channels, those with large activations, matter most. It scales those weight columns up before rounding, so they get relatively finer steps, and divides the activations by the same factor, which leaves the product unchanged. The version here is simplified: it scales each column by the square root of its mean activation, where real AWQ searches for the best exponent for each layer. Its results below are for this simplified version, not for AWQ itself.</p>
-  <p><b>GGUF</b> is not a quantiser but llama.cpp's file format, a single file with the weights, tokenizer and settings that runs on CPUs, Apple silicon and GPUs. Its "k-quant" types such as Q4_K_M use small blocks of weights grouped into super-blocks, each with its own scales, at about 4.5 to 5 bits a weight, and mix bit-widths across layers. llama.cpp was not run here, so GGUF is described, not measured.</p>
+  <p>Plain rounding treats every weight alone. GPTQ and AWQ use a little calibration text (sample inputs run through the model) to decide where rounding errors hurt least. GGUF is a file format that packages such quantised weights.</p>
+  <h3>GPTQ: correct the error as you go</h3>
+  <p><b>GPTQ</b> (2022) does not round each weight independently. It works through a layer like this:</p>
+  <ol>
+    <li>Round one input column of the weight matrix.</li>
+    <li>Adjust the columns not yet quantised to cancel the error that rounding caused on real inputs.</li>
+    <li>Move to the next column and repeat.</li>
+  </ol>
+  <p>The adjustment uses the inverse of H = XᵀX, built from the layer's inputs on the calibration text. H says how an error in one column can be offset by changes in the others.</p>
+  <p>The from-scratch version here is about 15 lines. It quantised the 0.5B model in 39 seconds and the 1.5B in 96 seconds, one layer at a time. Each layer was calibrated on the outputs of the already-quantised layers below it.</p>
+  <h3>AWQ: protect the important channels</h3>
+  <p><b>AWQ</b> (2023) starts from the observation that a few input channels, those with large activations, matter most. It scales those weight columns up before rounding, so they get relatively finer steps. It then divides the activations by the same factor, which leaves the product unchanged.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The AWQ here is simplified</div>
+    <p class="mb0">It scales each column by the square root of its mean activation, where real AWQ searches for the best exponent for each layer. The results below are for this simplified "AWQ-style" version, not for AWQ itself.</p>
+  </div></div>
+  <h3>GGUF: a file format, not a quantiser</h3>
+  <p><b>GGUF</b> is llama.cpp's file format: a single file with the weights, tokeniser and settings, which runs on CPUs, Apple silicon and GPUs.</p>
+  <ul>
+    <li>Its "k-quant" types, such as Q4_K_M, group small blocks of weights into super-blocks, each with its own scales.</li>
+    <li>They use about 4.5 to 5 bits a weight.</li>
+    <li>They mix bit-widths across layers.</li>
+  </ul>
+  <p>llama.cpp was not run here, so GGUF is described, not measured.</p>
 
   <h2>Quality, size and speed measured</h2>
-  <p>Quality was measured two ways: bits per byte on 150 KB of WikiText-2 with the base model (Chapter 10), and 60 three-digit additions with the Instruct model, answered greedily with only the number. GPTQ and AWQ-style were calibrated on 16 sequences of WikiText-2's training split.</p>
+  <p>A quantised model has to be judged on three things: how much quality it keeps, how much memory it saves, and whether it runs faster. This section measures all three, and the answers do not always line up.</p>
+  <h3>How quality was measured</h3>
+  <ul>
+    <li><b>Bits per byte (bpb):</b> on 150 KB of WikiText-2, with the base model (<a href="10-measuring-a-language-model.html">Chapter 10</a>). Lower is better.</li>
+    <li><b>Addition:</b> 60 three-digit additions with the Instruct model, answered greedily with only the number. Higher is better.</li>
+    <li><b>Calibration:</b> GPTQ and AWQ-style were calibrated on 16 sequences of WikiText-2's training split.</li>
+  </ul>
+  <p>In the table, "groups" means int4 with one scale per 128 weights; "bnb" means the bitsandbytes library.</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Method</th><th>Bits</th><th>0.5B bpb</th><th>0.5B addition</th><th>1.5B bpb</th><th>1.5B addition</th></tr></thead>
     <tbody>
       <tr><td>bf16 (reference)</td><td>16</td><td>0.929</td><td>86.7%</td><td>0.805</td><td>95.0%</td></tr>
       <tr><td>int8, per row</td><td>8</td><td>0.930</td><td>88.3%</td><td>0.806</td><td>96.7%</td></tr>
-      <tr><td>bitsandbytes int8 (LLM.int8)</td><td>8</td><td>0.932</td><td>90.0%</td><td>0.807</td><td>95.0%</td></tr>
+      <tr><td>bnb int8 (LLM.int8)</td><td>8</td><td>0.932</td><td>90.0%</td><td>0.807</td><td>95.0%</td></tr>
       <tr><td>int4, per row</td><td>4</td><td>1.210</td><td><b>11.7%</b></td><td>0.992</td><td><b>33.3%</b></td></tr>
-      <tr><td>int4, groups of 128</td><td>4.13</td><td>1.044</td><td>53.3%</td><td>0.864</td><td>88.3%</td></tr>
-      <tr><td>int4 groups of 128, GPTQ</td><td>4.13</td><td>0.979</td><td>41.7%</td><td>0.846</td><td>73.3%</td></tr>
-      <tr><td>int4 groups of 128, AWQ-style</td><td>4.13</td><td>1.017</td><td>5.0%</td><td>0.846</td><td>88.3%</td></tr>
-      <tr><td>bitsandbytes NF4, blocks of 64</td><td>4.13</td><td><b>0.968</b></td><td>51.7%</td><td><b>0.832</b></td><td><b>91.7%</b></td></tr>
+      <tr><td>Groups</td><td>4.13</td><td>1.044</td><td>53.3%</td><td>0.864</td><td>88.3%</td></tr>
+      <tr><td>Groups + GPTQ</td><td>4.13</td><td>0.979</td><td>41.7%</td><td>0.846</td><td>73.3%</td></tr>
+      <tr><td>Groups + AWQ-style</td><td>4.13</td><td>1.017</td><td>5.0%</td><td>0.846</td><td>88.3%</td></tr>
+      <tr><td>bnb NF4 (blocks of 64)</td><td>4.13</td><td><b>0.968</b></td><td>51.7%</td><td><b>0.832</b></td><td><b>91.7%</b></td></tr>
     </tbody>
   </table>
-  <p><b>Eight bits was free.</b> Both int8 methods moved bits per byte by at most 0.003, and addition within noise. <b>Four bits per row was not usable</b>, and <b>groups</b> recovered most of the loss: on 1.5B, from 33% to 88% on addition. By bits per byte, the methods that use calibration or better levels did better than plain rounding: GPTQ cut the 0.5B's excess over bf16 from 0.115 to 0.050, and NF4, with its smaller blocks and normal-shaped levels, did best at both sizes.</p>
-  <p><b>Text loss did not predict arithmetic.</b> On 0.5B, GPTQ had a better bits per byte than plain group rounding (0.979 against 1.044) but answered fewer additions (41.7% against 53.3%), and AWQ-style answered almost none (5.0%) with a bits per byte between the two. Its replies were well-formed numbers, just wrong: "700" for 964 + 494. An obvious suspect was the calibration text, prose for a model asked chat questions, so GPTQ and AWQ-style were re-run calibrated on chat-formatted Dolly conversations instead. The results moved in both directions (0.5B GPTQ fell to 11.7%, AWQ-style rose to 23.3%, 1.5B GPTQ rose to 81.7%), so calibration data did not explain it. What the measurements do show is that a 0.5B model's arithmetic at 4 bits is fragile: which rounding errors land on the weights it uses for carrying digits is close to luck, and the 1.5B model, with more redundancy, kept 73% to 92% under every grouped method. With 60 questions the standard error of an accuracy is about 4 to 7 points, so differences of 5 or so are noise.</p>
-  <p>The first grader for those additions read "1,426" as 1, so replies written with a thousands separator were marked wrong; every addition result above comes from a re-run with commas stripped, which changed three of them by up to 7 points.</p>
+  </div>
+  <h3>What the quality table shows</h3>
+  <ul>
+    <li><b>Eight bits was free.</b> Both int8 methods moved bits per byte by at most 0.003, and addition stayed within noise.</li>
+    <li><b>Four bits per row was not usable.</b> Groups recovered most of the loss: on 1.5B, addition went from 33% back to 88%.</li>
+    <li><b>Calibration and better levels helped text loss.</b> GPTQ cut the 0.5B's excess bits per byte over bf16 from 0.115 to 0.050. NF4, with its smaller blocks and normal-shaped levels, did best at both sizes.</li>
+  </ul>
+  <h3>Text loss did not predict arithmetic</h3>
+  <p>On 0.5B, GPTQ had better bits per byte than plain group rounding (0.979 against 1.044) but answered fewer additions (41.7% against 53.3%). AWQ-style answered almost none (5.0%), with a bits per byte between the two. Its replies were well-formed numbers, just wrong: "700" for 964 + 494.</p>
+  <p>An obvious suspect was the calibration text: prose, for a model asked chat questions. So GPTQ and AWQ-style were re-run, calibrated on chat-formatted Dolly conversations instead. The results moved in both directions:</p>
+  <ul>
+    <li>0.5B GPTQ fell to 11.7%.</li>
+    <li>0.5B AWQ-style rose to 23.3%.</li>
+    <li>1.5B GPTQ rose to 81.7%.</li>
+  </ul>
+  <p>So calibration data did not explain it. What the measurements do show is that a 0.5B model's arithmetic at 4 bits is fragile. Which rounding errors happen to land on the weights it uses for carrying digits is close to luck. The 1.5B model, with more redundancy, kept 73% to 92% under every grouped method.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Small test sets are noisy</div>
+    <p>With 60 questions, the standard error of an accuracy is about 4 to 7 points, so differences of 5 points or so are noise.</p>
+    <p class="mb0">Grading matters too. The first grader for these additions read "1,426" as 1, so replies written with a thousands separator were marked wrong. Every addition result above comes from a re-run with commas stripped, which changed three of them by up to 7 points.</p>
+  </div></div>
+  <h3>Memory and speed</h3>
+  <p>Memory and decoding speed were measured for the bitsandbytes formats, which really store weights in fewer bits. Speed is in tokens per second at batch sizes 1 and 16.</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>bitsandbytes, measured</th><th>0.5B memory</th><th>0.5B tokens/s (batch 1 / 16)</th><th>1.5B memory</th><th>1.5B tokens/s (batch 1 / 16)</th></tr></thead>
     <tbody>
       <tr><td>bf16</td><td>0.98 GB</td><td><b>76.6 / 1,177</b></td><td>3.10 GB</td><td><b>66.9 / 994</b></td></tr>
-      <tr><td>int8 (LLM.int8)</td><td>0.64 GB</td><td>13.8 / 207</td><td>1.71 GB</td><td>12.4 / 183</td></tr>
+      <tr><td>LLM.int8</td><td>0.64 GB</td><td>13.8 / 207</td><td>1.71 GB</td><td>12.4 / 183</td></tr>
       <tr><td>NF4</td><td><b>0.48 GB</b></td><td>64.5 / 923</td><td><b>1.13 GB</b></td><td>55.5 / 784</td></tr>
     </tbody>
   </table>
-  <p>NF4 cut the 1.5B model's memory by 64% (the embedding table stays in 16 bits, as in Chapter 22) but made decoding 17% slower at batch 1 and 21% slower at batch 16, and LLM.int8 was five and a half times slower. At these sizes Hugging Face's decoding spends most of each step on launching small kernels, not on reading weights, so reading fewer bytes cannot help, and turning 4-bit weights back into bf16 adds work. Quantisation speeds up decoding when reading the weights is the bottleneck, as for larger models at small batch sizes, and when a fused kernel multiplies directly from the packed format; engines such as llama.cpp, vLLM and TensorRT-LLM ship such kernels. Measure the speed on your own engine and model size, not from the bit-width.</p>
+  </div>
+  <ul>
+    <li><b>NF4</b> cut the 1.5B model's memory by 64% (the embedding table stays in 16 bits, as in Chapter 22). But it made decoding 17% slower at batch 1 and 21% slower at batch 16.</li>
+    <li><b>LLM.int8</b> was five and a half times slower than bf16.</li>
+  </ul>
+  <p>At these sizes, Hugging Face's decoding spends most of each step launching small kernels, not reading weights. So reading fewer bytes cannot help, and turning 4-bit weights back into bf16 adds work.</p>
+  <p>Quantisation speeds up decoding under two conditions:</p>
+  <ul>
+    <li>Reading the weights is the bottleneck, as for larger models at small batch sizes.</li>
+    <li>A fused kernel multiplies directly from the packed format. Engines such as llama.cpp, vLLM and TensorRT-LLM ship such kernels.</li>
+  </ul>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: time it, don't infer it</div>
+    <p class="mb0">Measure the speed on your own engine and model size, not from the bit-width.</p>
+  </div></div>
   <figure class="flow">
     <ol>
       <li data-k="start"><b>Start at 8 bits:</b> no measurable loss here</li>
@@ -136,7 +243,7 @@
 
   <div class="callout usecase">
     <div class="ico">📦</div>
-    <div class="body"><div class="title">Use case: running an open model on a laptop or a cheaper GPU</div><p>Almost every open model people run locally is quantised: a 7B model in 16 bits needs about 15 GB, in 4 bits about 4 to 5, which fits a laptop's memory or a mid-range GPU. Tools such as llama.cpp and Ollama download GGUF files at 4 to 5 bits by default, and serving engines offer GPTQ, AWQ and FP8 checkpoints for the same reason. The measurements here are why those defaults are 4-bit <i>grouped</i> formats, not plain int4, and why careful teams still check: a model that looks fine on perplexity can lose a narrow skill, and the smaller the model, the more fragile it is.</p></div>
+    <div class="body"><div class="title">Use case: running an open model on a laptop or a cheaper GPU</div><p>Almost every open model people run locally is quantised. A 7B model needs about 15 GB in 16 bits but about 4 to 5 GB in 4 bits, which fits a laptop's memory or a mid-range GPU.</p><p>Tools such as llama.cpp and Ollama download GGUF files at 4 to 5 bits by default, and serving engines offer GPTQ, AWQ and FP8 checkpoints for the same reason.</p><p>The measurements here explain why those defaults are 4-bit <i>grouped</i> formats, not plain int4. They also explain why careful teams still check: a model that looks fine on perplexity can lose a narrow skill, and the smaller the model, the more fragile it is.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -151,9 +258,9 @@
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> How does weight quantisation work, and why are group scales used?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Each weight is stored as a small integer times a shared scale, chosen so the largest weight in the group maps to the largest integer. The fewer the bits, the coarser the steps, so the question is which weights share a scale. Weights have outliers, so one scale for a whole matrix wastes almost all the levels: at int4 that lost 84% of one Qwen matrix. A scale per row gave 23%, a scale per 128 weights 13%, for an eighth of a bit extra. On Qwen2.5-1.5B, 3-digit addition went from 95% in bf16 to 33% at int4 per row and back to 88% with groups. Eight bits cost nothing measurable. Methods like GPTQ, which corrects rounding errors using calibration data, AWQ, which protects channels with large activations, and NF4's normal-shaped levels improve on plain rounding at 4 bits.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Each weight is stored as a small integer times a shared scale, chosen so the largest weight in the group maps to the largest integer. The fewer the bits, the coarser the steps, so the key question is which weights share a scale.</p><p>Weights have outliers, so one scale for a whole matrix wastes almost all the levels: at int4 that lost 84% of one Qwen matrix. A scale per row gave 23% error, and a scale per 128 weights 13%, for an eighth of a bit extra.</p><p>On Qwen2.5-1.5B, 3-digit addition went from 95% in bf16 to 33% at int4 per row, and back to 88% with groups. Eight bits cost nothing measurable. At 4 bits, three things improve on plain rounding: GPTQ, which corrects rounding errors using calibration data; AWQ, which protects channels with large activations; and NF4's normal-shaped levels.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Your team wants to serve a 4-bit model to cut costs. What do you check?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Three things. Quality on our own tasks, not just perplexity: in my measurements on a 0.5B model GPTQ had better bits per byte than plain group rounding but worse arithmetic, and a simplified AWQ collapsed on arithmetic, so I would run the evaluation suite we care about, with enough examples for error bars, and calibrate on text like our traffic. Speed on our serving engine: with bitsandbytes NF4 on these small models decoding was 17% slower than bf16, because each step was launch-bound and dequantisation added work, so the gain depends on fused low-bit kernels and on the model being large enough for weight reads to dominate. And memory: the saving is real, 3.1 to 1.1 GB for the 1.5B, and it can buy a larger batch or KV cache, which is often where the cost saving actually comes from. I would also try 8 bits first, since it was free here.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Three things. First, quality on our own tasks, not just perplexity. In my measurements on a 0.5B model, GPTQ had better bits per byte than plain group rounding but worse arithmetic, and a simplified AWQ collapsed on arithmetic. So I would run the evaluation suite we care about, with enough examples for error bars, and calibrate on text like our traffic.</p><p>Second, speed on our serving engine. With bitsandbytes NF4 on these small models, decoding was 17% slower than bf16, because each step was launch-bound and dequantisation added work. The gain depends on fused low-bit kernels and on the model being large enough for weight reads to dominate.</p><p>Third, memory. The saving is real, 3.1 to 1.1 GB for the 1.5B, and it can buy a larger batch or KV cache, which is often where the cost saving actually comes from. I would also try 8 bits first, since it was free here.</p></div></details>
   </div></div>
 
   <div class="takeaways">
