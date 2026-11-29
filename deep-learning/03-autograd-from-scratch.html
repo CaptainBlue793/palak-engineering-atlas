@@ -31,8 +31,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 3</span><span class="pill">Beginner</span><span class="pill">⏱ 50 min</span></div>
     <h1>Autograd from Scratch: <span class="grad">a Scalar Engine</span></h1>
-    <p class="lead">Every time you call <code>loss.backward()</code>, PyTorch computes the gradient of the loss with respect to millions of weights in about the time of one more forward pass. It feels like magic until you build it, and then it is three ideas: record every operation as a node in a graph, give each operation a rule for passing gradients backwards (its local derivative), and visit the nodes in reverse topological order so each one has received all its gradient before it passes any on. This chapter builds exactly that, in about a hundred lines of plain Python that work on single numbers.</p>
-    <p class="lead">Then it is measured. On 200 random expressions mixing products, powers, tanh and exp, the engine agreed with PyTorch to within 2.8 × 10⁻¹⁴, the limit of float64. It trained a 2-16-16-1 network to 99% accuracy on the two-moons dataset, with 130,618 nodes in each step’s graph, at 1.19 seconds per step, 2,479 times slower than PyTorch doing the same work. And two classic implementation bugs are planted and measured: writing <code>=</code> instead of <code>+=</code> in one backward rule halved a gradient, and leaving out the visited set in the sort turned 21 node visits into 2,097,151.</p>
+    <p class="lead">Every time you call <code>loss.backward()</code>, PyTorch computes the gradient of the loss with respect to millions of weights, in about the time of one more forward pass. It feels like magic until you build it. Then it turns out to be three ideas.</p>
+    <p class="lead">Record every operation as a node in a graph; give each operation a rule for passing gradients backwards (its local derivative); and visit the nodes in reverse topological order. This chapter builds exactly that in about a hundred lines of plain Python that work on single numbers, then measures it.</p>
     <ul class="objectives">
       <li><span>Represent a computation as a graph of values and operations</span></li>
       <li><span>Write the local backward rule for +, ×, power, tanh, exp and ReLU</span></li>
@@ -46,15 +46,36 @@
     <div class="ico">📚</div>
     <div class="body"><div class="title">What you need before this chapter</div>
       <ul class="mb0">
-        <li><b>The chain rule and reverse mode:</b> <a href="p2-matrix-calculus.html">P2</a>. <b>PyTorch’s graph from the outside:</b> <a href="p4-pytorch-modules-and-autograd.html">P4</a>.</li>
+        <li><b>The chain rule and reverse mode:</b> <a href="p2-matrix-calculus.html">P2</a>.</li>
+        <li><b>PyTorch’s graph from the outside:</b> <a href="p4-pytorch-modules-and-autograd.html">P4</a>.</li>
         <li><b>Neurons and why we need gradients:</b> <a href="02-the-neuron-and-the-perceptron.html">Chapter 2</a>.</li>
       </ul>
     </div>
   </div>
 
+  <div class="callout house">
+    <div class="ico">🧪</div>
+    <div class="body"><div class="title">The experiments behind this chapter</div>
+      <p>The hundred-line engine is built, then measured four ways:</p>
+      <ul class="mb0">
+        <li><b>Correctness:</b> on 200 random expressions mixing products, powers, tanh and exp, it agreed with PyTorch to within 2.8 × 10⁻¹⁴, the limit of float64.</li>
+        <li><b>Training:</b> it trained a 2-16-16-1 network to 99% accuracy on the two-moons dataset.</li>
+        <li><b>Speed:</b> each training step built 130,618 nodes and took 1.19 seconds, 2,479 times slower than PyTorch doing the same work.</li>
+        <li><b>Two planted bugs:</b> writing <code>=</code> instead of <code>+=</code> in one backward rule halved a gradient, and leaving the visited set out of the sort turned 21 node visits into 2,097,151.</li>
+      </ul>
+    </div>
+  </div>
+
   <h2>Computation graphs</h2>
-  <p>Take L = tanh(a·b + c) · a with a = 2, b = −3, c = 10. Computing it creates intermediate values: d = a·b + c = 4, e = tanh(d) = 0.99933, L = e · a = 1.99866. Each intermediate remembers which values it came from and which operation made it. Those links form a directed acyclic graph with the inputs at one end and L at the other. Note that a appears twice, once inside d and once in the final product; the graph is not a tree.</p>
-  <p>The engine wraps each number in a <code>Value</code> object that holds its data, its gradient (∂L/∂itself, filled in later) and a small function, <code>_back</code>, that knows how to push the gradient to its parents:</p>
+  <p>A <b>computation graph</b> is the record of how a result was computed: every intermediate value, with links to the values it came from. Autograd walks this record backwards to find gradients.</p>
+  <p>Take L = tanh(a·b + c) · a with a = 2, b = −3 and c = 10. Computing it creates three intermediate values:</p>
+  <ul>
+    <li>d = a·b + c = 4;</li>
+    <li>e = tanh(d) = 0.99933;</li>
+    <li>L = e · a = 1.99866.</li>
+  </ul>
+  <p>Each intermediate remembers which values it came from and which operation made it. Those links form a directed acyclic graph, with the inputs at one end and L at the other. Note that a appears twice, once inside d and once in the final product, so the graph is not a tree.</p>
+  <p>The engine wraps each number in a <code>Value</code> object. It holds three things: the number itself, its gradient (∂L/∂itself, filled in later), and a small function, <code>_back</code>, that knows how to push the gradient to its parents:</p>
 <pre class="code"><span class="k">class</span> <span class="t">Value</span>:
     <span class="k">def</span> <span class="f">__init__</span>(self, data, prev=(), op=<span class="s">""</span>):
         self.data, self.grad, self._prev, self._back, self.op = <span class="f">float</span>(data), <span class="m">0.0</span>, prev, <span class="k">None</span>, op
@@ -76,7 +97,14 @@
     <span class="c"># __pow__, exp, log and relu follow the same pattern; -, / and radd are built from these</span></pre>
 
   <h2>Local derivatives</h2>
-  <p>Each operation only has to know its own derivative. For c = a + b, ∂c/∂a = ∂c/∂b = 1, so addition passes the incoming gradient unchanged to both parents: it is a <b>gradient distributor</b>. For c = a × b, ∂c/∂a = b, so multiplication sends each parent the incoming gradient times the <i>other</i> factor: a <b>gradient swapper</b>. tanh passes back (1 − tanh²), computed from the output it saved in the forward pass, which is why PyTorch refuses in-place edits of saved outputs (P4). ReLU passes the gradient through if its input was positive and blocks it otherwise: a <b>gradient gate</b>. The chain rule says how to combine them: a node’s gradient is the sum, over every path to the loss, of the products of local derivatives along the path. The engine never enumerates paths; it gets the same sum by letting gradients flow backwards and accumulate.</p>
+  <p>Each operation only has to know its own derivative. The engine combines these local rules; no operation needs to know anything about the rest of the graph.</p>
+  <ul>
+    <li><b>Addition is a gradient distributor.</b> For c = a + b, ∂c/∂a = ∂c/∂b = 1, so addition passes the incoming gradient unchanged to both parents.</li>
+    <li><b>Multiplication is a gradient swapper.</b> For c = a × b, ∂c/∂a = b, so each parent receives the incoming gradient times the <i>other</i> factor.</li>
+    <li><b>tanh scales by its saved output.</b> It passes back (1 − tanh²), computed from the output it saved in the forward pass. This is why PyTorch refuses in-place edits of saved outputs (P4).</li>
+    <li><b>ReLU is a gradient gate.</b> It passes the gradient through if its input was positive and blocks it otherwise.</li>
+  </ul>
+  <p>The chain rule says how to combine them: a node’s gradient is the sum, over every path to the loss, of the products of local derivatives along that path. The engine never lists the paths. It gets the same sum by letting gradients flow backwards and accumulate.</p>
   <table class="t cmp">
     <thead><tr><th>Operation</th><th>Forward</th><th>Backward: each parent receives</th><th>Behaviour</th></tr></thead>
     <tbody>
@@ -90,7 +118,8 @@
   </table>
 
   <h2>Topological sort and the backward pass</h2>
-  <p>A node can only pass its gradient on once it has received all of it, from every path. In the example, a’s gradient arrives from two places (through d and through the final product), and both must have arrived before anything uses a.grad. Ordering the nodes so that every node comes after all its inputs is a <b>topological sort</b>; running the <code>_back</code> functions in the reverse of that order guarantees every node is complete before it is used:</p>
+  <p>A node can only pass its gradient on once it has received all of it, from every path. In the example, a’s gradient arrives from two places (through d and through the final product), and both must arrive before anything uses a.grad.</p>
+  <p>Ordering the nodes so that every node comes after all its inputs is called a <b>topological sort</b>. Running the <code>_back</code> functions in the reverse of that order guarantees every node is complete before it is used:</p>
 <pre class="code">    <span class="k">def</span> <span class="f">backward</span>(self):
         order, seen = [], <span class="f">set</span>()
         <span class="k">def</span> <span class="f">visit</span>(v):                          <span class="c"># depth-first: inputs first, then the node</span>
@@ -138,8 +167,22 @@
   </div>
 
   <h2>Accumulating gradients</h2>
-  <p>Every backward rule above uses <code>+=</code>, and that is not a style choice. When a value feeds into two operations, each sends it a share of the gradient, and the chain rule says the total is the <b>sum</b>. Writing <code>=</code> makes the last share overwrite the others. Planted in the multiply rule and measured: for y = x · x at x = 3 the gradient should be 6; with <code>=</code> it was 3, because x’s two roles as left and right factor each wrote 3 and the second overwrote the first. For y = 4x + 5x it should be 9; with <code>=</code> it was 4. Nothing crashed. A network trained with such a rule still learns, just wrongly, which is the worst kind of bug.</p>
-  <p>Accumulation has a consequence for training: gradients must be <b>reset</b> to zero before each backward pass, or step t uses the sum of all gradients so far. That is the engine’s version of <code>optimizer.zero_grad()</code> (P4 measured what forgetting it does). The second planted bug removes the <code>seen</code> set from the sort. On a chain where each value is built from the previous one used twice, v = v · v repeated 20 times, the graph has 21 nodes, but a sort without the set visits a node once for every path that reaches it: 2²¹ − 1 = 2,097,151 visits. At depth 5 it was 63 against 6; at depth 15, 65,535 against 16. Real networks reuse values everywhere (every weight feeds every example in a batch), so the visited set is the difference between linear and exponential time.</p>
+  <p>Every backward rule above uses <code>+=</code>, and that is not a style choice. When a value feeds into two operations, each sends it a share of the gradient, and the chain rule says the total is the <b>sum</b>. Writing <code>=</code> makes the last share overwrite the others.</p>
+  <p>To see the damage, the bug was planted in the multiply rule and measured on two expressions:</p>
+  <div class="table-wrap">
+    <table class="t cmp">
+      <thead><tr><th>Expression</th><th>Correct gradient</th><th>With <code>=</code></th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td>x · x at 3</td><td><span class="cx good">6</span></td><td><span class="cx bad">3</span></td><td>x’s two roles, as left and right factor, each wrote 3; the second overwrote the first</td></tr>
+        <tr><td>4x + 5x</td><td><span class="cx good">9</span></td><td><span class="cx bad">4</span></td><td>Only one of the two contributions survived</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Nothing crashed. A network trained with such a rule still learns, just wrongly, which is the worst kind of bug.</p>
+  <h3>Resetting gradients</h3>
+  <p>Accumulation has a consequence for training: gradients must be <b>reset</b> to zero before each backward pass. Otherwise step t uses the sum of every gradient so far. That reset is the engine’s version of <code>optimizer.zero_grad()</code> (P4 measured what forgetting it does).</p>
+  <h3>The visited set</h3>
+  <p>The second planted bug removes the <code>seen</code> set from the sort. The test graph is a chain where each value is built from the previous one used twice: v = v · v, repeated 20 times. The graph has 21 nodes, but a sort without the set visits a node once for every path that reaches it, which is 2²¹ − 1 = 2,097,151 visits.</p>
   <table class="t cmp">
     <thead><tr><th>v = v · v, repeated</th><th>Nodes in the graph</th><th>Visits with the seen set</th><th>Visits without it</th></tr></thead>
     <tbody>
@@ -149,9 +192,28 @@
       <tr><td>20 times</td><td>21</td><td>21</td><td><b>2,097,151</b></td></tr>
     </tbody>
   </table>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice</div>
+    <p class="mb0">Real networks reuse values everywhere: every weight feeds every example in a batch. The visited set is the difference between linear and exponential time, and <code>+=</code> with a reset each step is the only correct way to collect gradients.</p>
+  </div></div>
 
   <h2>Training a tiny network with it</h2>
-  <p>A neuron is a weighted sum of Values plus a bias, passed through tanh; a layer is a list of neurons; an MLP is a list of layers. With those three small classes (about 20 more lines) the engine trains a real classifier. On 200 points of the two-moons dataset, a 2-16-16-1 network with 337 parameters went from 67.5% training accuracy at initialisation to 99% in 100 full-batch steps, with the hinge loss falling to 0.060. PyTorch, given the same model, loss and learning-rate schedule, also reached 99%. The engine’s results are right; its speed is not: each step built a graph of 130,618 Value nodes, one Python object per scalar operation, and took 1.19 seconds, against 0.48 ms for PyTorch on the CPU, which runs each layer as one matrix multiply. Chapter 4 makes the same idea fast by working on whole tensors.</p>
+  <p>With the engine working, a network needs only three small classes on top of it (about 20 more lines):</p>
+  <ul>
+    <li>a <b>neuron</b> is a weighted sum of Values plus a bias, passed through tanh;</li>
+    <li>a <b>layer</b> is a list of neurons;</li>
+    <li>an <b>MLP</b> (multilayer perceptron) is a list of layers.</li>
+  </ul>
+  <p>The test was 200 points of the two-moons dataset and a 2-16-16-1 network with 337 parameters. It went from 67.5% training accuracy at initialisation to 99% in 100 full-batch steps, with the hinge loss falling to 0.060. PyTorch, given the same model, loss and learning-rate schedule, also reached 99%.</p>
+  <div class="table-wrap">
+    <table class="t cmp">
+      <thead><tr><th>Engine</th><th>Training accuracy</th><th>Time per step</th><th>How it computes</th></tr></thead>
+      <tbody>
+        <tr><td>Scalar engine</td><td>99%</td><td><span class="cx bad">1.19 s</span></td><td>130,618 Value nodes per step, one Python object per scalar operation</td></tr>
+        <tr><td>PyTorch (CPU)</td><td>99%</td><td><span class="cx good">0.48 ms</span></td><td>Each layer runs as one matrix multiply</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The engine’s results are right; its speed is not, at 2,479 times slower. Chapter 4 makes the same idea fast by working on whole tensors.</p>
 <pre class="code"><span class="k">for</span> step <span class="k">in</span> <span class="f">range</span>(<span class="m">101</span>):
     scores = [<span class="f">model</span>([<span class="t">Value</span>(a), <span class="t">Value</span>(b)]) <span class="k">for</span> a, b <span class="k">in</span> X]                    <span class="c"># 200 forward passes, one graph</span>
     loss = <span class="f">sum</span>(((<span class="m">1</span> - yi * s).<span class="f">relu</span>() <span class="k">for</span> yi, s <span class="k">in</span> <span class="f">zip</span>(y, scores)), <span class="t">Value</span>(<span class="m">0</span>)) * (<span class="m">1</span> / <span class="f">len</span>(X))
@@ -161,7 +223,10 @@
 
   <div class="callout usecase">
     <div class="ico">🧮</div>
-    <div class="body"><div class="title">Use case: gradients through a pricing formula</div><p>A revenue team has a pricing model that is not a neural network at all: a few dozen lines of arithmetic combining demand elasticities, discounts and shipping costs into expected profit. They want to know how profit responds to each of 40 inputs. Finite differences would need 40 extra evaluations and suffer the precision problems of P2. Running the formula on PyTorch tensors with <code>requires_grad=True</code>, the same graph-and-backward machinery as this chapter, gives all 40 sensitivities from one backward pass, exactly, and lets them optimise prices directly by gradient ascent. Autograd is a general tool for differentiating programs, not only for training networks.</p></div>
+    <div class="body"><div class="title">Use case: gradients through a pricing formula</div>
+      <p>A revenue team has a pricing model that is not a neural network at all: a few dozen lines of arithmetic that combine demand elasticities, discounts and shipping costs into expected profit. They want to know how profit responds to each of its 40 inputs.</p>
+      <p>Finite differences would need 40 extra evaluations and suffer the precision problems of P2. Instead they run the formula on PyTorch tensors with <code>requires_grad=True</code>, the same graph-and-backward machinery as this chapter. One backward pass gives all 40 sensitivities exactly, and lets them optimise prices directly by gradient ascent.</p>
+      <p class="mb0">Autograd is a general tool for differentiating programs, not only for training networks.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -175,9 +240,9 @@
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> How does reverse-mode automatic differentiation work?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>During the forward pass every operation records its inputs and how to differentiate itself, building a directed acyclic graph from the inputs to the loss. To get gradients, you set the loss’s gradient to 1, sort the graph topologically, and visit the nodes in reverse order; each node multiplies its gradient by its local derivatives and adds the result into its parents’ gradients. Because nodes are visited after everything that depends on them, each node’s gradient is complete before it is used. One backward pass gives the gradient with respect to every input. I built one in about a hundred lines and it matched PyTorch to 10⁻¹⁴ on random expressions.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>During the forward pass, every operation records its inputs and how to differentiate itself. That builds a directed acyclic graph from the inputs to the loss.</p><p>To get gradients, you set the loss’s gradient to 1, sort the graph topologically and visit the nodes in reverse order. Each node multiplies its gradient by its local derivatives and adds the result into its parents’ gradients. Because a node is visited only after everything that depends on it, its gradient is complete before it is used.</p><p>One backward pass gives the gradient with respect to every input. I built one in about a hundred lines, and it matched PyTorch to 10⁻¹⁴ on random expressions.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Why must gradients accumulate with += in each backward rule, and what does that imply for the training loop?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>A value that is used in several places receives a gradient contribution from each use, and the chain rule says its total gradient is the sum over all paths to the loss. With plain assignment the last contribution overwrites the others: I measured x·x at x = 3 giving 3 instead of 6. The implication is that gradients persist after backward, so the training loop has to reset them to zero before each new backward pass, which is what <code>optimizer.zero_grad()</code> does in PyTorch. The same property lets you accumulate gradients over several micro-batches on purpose before one optimiser step.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>A value used in several places receives a gradient contribution from each use, and the chain rule says its total gradient is the sum over all paths to the loss. With plain assignment the last contribution overwrites the others: I measured x·x at x = 3 giving 3 instead of 6.</p><p>The implication is that gradients persist after backward. The training loop has to reset them to zero before each new backward pass, which is what <code>optimizer.zero_grad()</code> does in PyTorch. The same property lets you accumulate gradients over several micro-batches on purpose before one optimiser step.</p></div></details>
   </div></div>
 
   <div class="takeaways">

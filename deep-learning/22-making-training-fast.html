@@ -25,8 +25,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 22</span><span class="pill">Advanced</span><span class="pill">⏱ 50 min</span></div>
     <h1>Making Training Fast: <span class="grad">Profiling &amp; torch.compile</span></h1>
-    <p class="lead">Training speed decides how many experiments you can run, and most training loops leave a large factor on the table. Finding it is a measurement problem, not a bag of tricks: a step’s time is the GPU’s kernels, the CPU’s work launching them, the input pipeline feeding them, and any moment the two processors wait for each other. Each fix helps only if it targets the part that is actually slow, so the method is always the same: time it properly, profile it, fix the largest cost, and time it again.</p>
-    <p class="lead">This chapter runs that loop on a CIFAR-10 CNN step on an RTX 5070 Ti and takes it from 11.9 ms to 3.7 ms, 3.3 times faster, one measured change at a time. Along the way: a CPU augmentation pipeline that left the GPU idle for 43% of every step until it had enough worker processes, a memory-layout setting that made the step 3.4 times <i>slower</i> in fp32 and cut the bf16 step by 31%, a cuDNN flag that did nothing here, torch.compile’s 20% at a one-off cost of 15.8 seconds, and CUDA graphs’ last 5%.</p>
+    <p class="lead">Training speed decides how many experiments you can run, and most training loops leave a large factor on the table. Finding it is a measurement problem, not a bag of tricks: each fix helps only if it targets the part of the step that is actually slow.</p>
+    <p class="lead">So the method is always the same: time the step properly, profile it, fix the largest cost, and time it again. This chapter runs that loop on a convolutional network, one measured change at a time, and makes its training step 3.3 times faster.</p>
     <ul class="objectives">
       <li><span>Time GPU code correctly and decide whether a step is GPU-, CPU- or input-bound</span></li>
       <li><span>Read a PyTorch profiler table and group the time into what can be fixed</span></li>
@@ -40,49 +40,91 @@
     <div class="ico">📚</div>
     <div class="body"><div class="title">What you need before this chapter</div>
       <ul class="mb0">
-        <li><b>Asynchronous execution, timing with <code>synchronize()</code>, launch overhead:</b> <a href="p7-the-gpu-for-deep-learning.html">P7</a>. <b>bf16 and layouts:</b> <a href="21-mixed-precision-training.html">Chapter 21</a>.</li>
-        <li>The same ladder for a transformer (TF32, fused AdamW, compile, MFU) is LLMs <a href="../llms/13-training-efficiently-on-one-gpu.html">Chapter 13</a>; this chapter covers the method on a convolutional network, where the bottlenecks are different.</li>
+        <li><b>Asynchronous execution, timing with <code>synchronize()</code>, launch overhead:</b> <a href="p7-the-gpu-for-deep-learning.html">P7</a></li>
+        <li><b>bf16 and memory layouts:</b> <a href="21-mixed-precision-training.html">Chapter 21</a></li>
+        <li><b>Going further:</b> the same ladder for a transformer (TF32, fused AdamW, compile, MFU) is LLMs <a href="../llms/13-training-efficiently-on-one-gpu.html">Chapter 13</a>. This chapter covers the method on a convolutional network, where the bottlenecks are different.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="callout house">
+    <div class="ico">🧪</div>
+    <div class="body"><div class="title">The experiment behind this chapter</div>
+      <p>One CIFAR-10 training step, sped up one measured change at a time on an RTX 5070 Ti.</p>
+      <ul class="mb0">
+        <li><b>Overall:</b> the step went from 11.9 ms to 3.7 ms, 3.3 times faster.</li>
+        <li><b>Input pipeline:</b> CPU augmentation left the GPU idle for 43% of every step until the loader had enough worker processes.</li>
+        <li><b>Memory layout:</b> one setting made the step 3.4 times <i>slower</i> in fp32 and cut the bf16 step by 31%.</li>
+        <li><b>A cuDNN flag:</b> did nothing here.</li>
+        <li><b>Compilation:</b> <code>torch.compile</code> gave 20%, at a one-off cost of 15.8 seconds; CUDA graphs added the last 5%.</li>
       </ul>
     </div>
   </div>
 
   <h2>Where time goes</h2>
-  <p>The model is a 5-convolution CIFAR-10 network (64 to 256 channels, BatchNorm, ReLU, max-pooling) trained with SGD on batches of 256. Each version of the step was timed over 60 steps after 10 warm-up steps, with <code>torch.cuda.synchronize()</code> before reading the clock, because the GPU runs asynchronously and an unsynchronised timer measures only how fast the CPU queues work (P7). The whole ladder:</p>
+  <p>A training step’s time is made of four things, and any of them can be the slow part:</p>
+  <ul>
+    <li><b>The GPU’s kernels:</b> the arithmetic itself (a kernel is one function the GPU runs, such as a convolution).</li>
+    <li><b>The CPU’s launch work:</b> the time it spends telling the GPU which kernels to run.</li>
+    <li><b>The input pipeline:</b> loading and preparing each batch.</li>
+    <li><b>Waiting:</b> any moment one processor sits idle until the other catches up.</li>
+  </ul>
+  <p>The model here is a 5-convolution CIFAR-10 network (64 to 256 channels, BatchNorm, ReLU, max-pooling), trained with SGD on batches of 256. Each version of the step was timed over 60 steps after 10 warm-up steps.</p>
+  <p>The timer called <code>torch.cuda.synchronize()</code> before reading the clock. The GPU runs asynchronously, so an unsynchronised timer measures only how fast the CPU queues work (<a href="p7-the-gpu-for-deep-learning.html">P7</a>). The whole ladder:</p>
+  <div class="table-wrap">
   <table class="t cmp">
-    <thead><tr><th>Step version</th><th>ms per step</th><th>Images per second</th></tr></thead>
+    <thead><tr><th>Rung</th><th>Step version</th><th>ms per step</th><th>Images per second</th></tr></thead>
     <tbody>
-      <tr><td>1. fp32, a CPU <code>DataLoader</code> over in-memory tensors</td><td>11.93</td><td>21,454</td></tr>
-      <tr><td>2. fp32, data already on the GPU</td><td>11.69</td><td>21,899</td></tr>
-      <tr><td>3. + <code>cudnn.benchmark = True</code></td><td>11.70</td><td>21,880</td></tr>
-      <tr><td>4. + channels-last, still fp32</td><td>39.72</td><td>6,445</td></tr>
-      <tr><td>4b. bf16 autocast, default NCHW layout</td><td>6.93</td><td>36,956</td></tr>
-      <tr><td>5. bf16 autocast + channels-last</td><td>4.80</td><td>53,313</td></tr>
-      <tr><td>6. + <code>torch.compile</code></td><td>3.86</td><td>66,403</td></tr>
-      <tr><td>7. + CUDA graphs (<code>mode="reduce-overhead"</code>)</td><td><b>3.66</b></td><td><b>70,013</b></td></tr>
+      <tr><td>1. Baseline</td><td>fp32, a CPU <code>DataLoader</code> over in-memory tensors</td><td>11.93</td><td>21,454</td></tr>
+      <tr><td>2. Data on GPU</td><td>fp32, data already on the GPU</td><td>11.69</td><td>21,899</td></tr>
+      <tr><td>3. cuDNN tuning</td><td>+ <code>cudnn.benchmark = True</code></td><td>11.70</td><td>21,880</td></tr>
+      <tr><td>4. Channels-last</td><td>+ channels-last, still fp32</td><td><span class="cx bad">39.72</span></td><td>6,445</td></tr>
+      <tr><td>4b. bf16</td><td>bf16 autocast, default NCHW layout</td><td>6.93</td><td>36,956</td></tr>
+      <tr><td>5. bf16 + layout</td><td>bf16 autocast + channels-last</td><td>4.80</td><td>53,313</td></tr>
+      <tr><td>6. Compile</td><td>+ <code>torch.compile</code></td><td>3.86</td><td>66,403</td></tr>
+      <tr><td>7. CUDA graphs</td><td>+ CUDA graphs (<code>mode="reduce-overhead"</code>)</td><td class="best"><b>3.66</b></td><td class="best"><b>70,013</b></td></tr>
     </tbody>
   </table>
-  <p>Not every row is an improvement, and that is the most useful thing about the table. Putting the data on the GPU saved 2% because this DataLoader did no per-image work; cuDNN’s autotuner found nothing better than its default choice; channels-last made the fp32 step 3.4 times slower. Precision gave the biggest single gain, then fusion. A ladder like this is only trustworthy if every rung is measured, because the intuitions behind each “optimisation” are hardware- and model-specific.</p>
+  </div>
+  <p>Not every row is an improvement, and that is the most useful thing about the table:</p>
+  <ul>
+    <li><b>Data on the GPU</b> saved only 2%, because this DataLoader did no per-image work.</li>
+    <li><b>cuDNN’s autotuner</b> found nothing better than its default choice.</li>
+    <li><b>Channels-last</b> made the fp32 step 3.4 times slower.</li>
+    <li><b>Precision</b> gave the biggest single gain, then fusion.</li>
+  </ul>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: measure every rung</div>
+    <p class="mb0">The intuitions behind each “optimisation” are hardware- and model-specific. A ladder like this is only trustworthy if every rung is measured.</p>
+  </div></div>
 
   <h2>The profiler</h2>
-  <p><code>torch.profiler</code> records every operation the CPU dispatched and every kernel the GPU ran, with their durations. Profiled on step 5 (bf16, channels-last, eager), grouped by the operation that launched each kernel and counting only the GPU time of that operation’s own kernels:</p>
+  <p>Timing tells you how slow a step is; a profiler tells you why. <code>torch.profiler</code> records every operation the CPU dispatched and every kernel the GPU ran, with their durations.</p>
+  <p>The profile below is of step 5 (bf16, channels-last, eager mode, meaning not compiled). The time is grouped by the operation that launched each kernel, counting only the GPU time of that operation’s own kernels:</p>
 <pre class="code"><span class="k">from</span> torch.profiler <span class="k">import</span> profile, ProfilerActivity
 <span class="k">with</span> <span class="f">profile</span>(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) <span class="k">as</span> prof:
     <span class="k">for</span> _ <span class="k">in</span> <span class="f">range</span>(<span class="m">10</span>): <span class="f">step</span>()
     torch.cuda.<span class="f">synchronize</span>()
 <span class="f">print</span>(prof.<span class="f">key_averages</span>().<span class="f">table</span>(sort_by=<span class="s">"self_cuda_time_total"</span>, row_limit=<span class="m">12</span>))   <span class="c"># self time: no double counting of nested ops</span></pre>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Operation</th><th>GPU ms per step</th><th>Share</th></tr></thead>
     <tbody>
-      <tr><td>Convolution backward (5 layers)</td><td>1.56</td><td>34%</td></tr>
-      <tr><td>Convolution forward</td><td>0.83</td><td>18%</td></tr>
-      <tr><td>BatchNorm backward and forward</td><td>1.04</td><td>23%</td></tr>
-      <tr><td>Max-pooling backward and forward</td><td>0.56</td><td>12%</td></tr>
-      <tr><td>ReLU backward and forward</td><td>0.38</td><td>8%</td></tr>
-      <tr><td>Everything else (optimiser, zeroing, copies)</td><td>0.21</td><td>5%</td></tr>
+      <tr><td>Conv backward</td><td>1.56 (5 layers)</td><td>34%</td></tr>
+      <tr><td>Conv forward</td><td>0.83</td><td>18%</td></tr>
+      <tr><td>BatchNorm</td><td>1.04 (backward and forward)</td><td>23%</td></tr>
+      <tr><td>Max-pooling</td><td>0.56 (backward and forward)</td><td>12%</td></tr>
+      <tr><td>ReLU</td><td>0.38 (backward and forward)</td><td>8%</td></tr>
+      <tr><td>Everything else</td><td>0.21 (optimiser, zeroing, copies)</td><td>5%</td></tr>
       <tr><td><b>Total GPU time</b></td><td><b>4.59</b></td><td>129 kernels per step</td></tr>
     </tbody>
   </table>
-  <p>Two readings decide what to do next. First, the GPU was busy for 4.59 ms of a 4.80 ms step, 96%, so this step is <b>GPU-bound</b>: shaving CPU overhead cannot help much, and only less GPU work can. Second, only half of that GPU time is convolutions, the arithmetic the tensor cores accelerate. The other half is BatchNorm, pooling and ReLU, operations that do a few additions per number and spend their time reading and writing memory. Each one reads a full activation tensor from GPU memory and writes another back. That memory-bound half is what kernel fusion attacks.</p>
+  </div>
+  <p>Two readings decide what to do next:</p>
+  <ul>
+    <li><b>The step is GPU-bound.</b> The GPU was busy for 4.59 ms of a 4.80 ms step, 96%. Shaving CPU overhead cannot help much; only less GPU work can.</li>
+    <li><b>Half the GPU time is memory-bound.</b> Only about half is convolutions, the arithmetic the tensor cores accelerate. The other half is BatchNorm, pooling and ReLU: operations that do a few additions per number and spend their time reading and writing memory.</li>
+  </ul>
+  <p>Each of those memory-bound operations reads a full activation tensor from GPU memory and writes another back. That half of the step is what kernel fusion attacks.</p>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Speed lab</span><span class="p-tag">Measured on an RTX 5070 Ti</span></div>
@@ -99,37 +141,96 @@
   </div>
 
   <h2>Feeding the GPU</h2>
-  <p>The ladder’s first two rows hide the usual bottleneck, because that DataLoader only sliced tensors that were already in memory. A real pipeline decodes and augments each image on the CPU. Measured with a typical per-image augmentation (random crop with padding, flip, normalise) feeding the fast bf16 step, which needs 4.81 ms of GPU time on its own:</p>
+  <p>The ladder’s first two rows hide the usual bottleneck, because that DataLoader only sliced tensors that were already in memory. A real pipeline decodes and augments each image on the CPU.</p>
+  <p>The table below adds a typical per-image augmentation (random crop with padding, flip, normalise) in front of the fast bf16 step. That step needs 4.81 ms of GPU time on its own; “GPU busy” is that time divided by the measured step time.</p>
+  <div class="table-wrap">
   <table class="t cmp">
-    <thead><tr><th>Input pipeline</th><th>ms per step</th><th>GPU busy</th></tr></thead>
+    <thead><tr><th>Input pipeline</th><th>Details</th><th>ms per step</th><th>GPU busy</th></tr></thead>
     <tbody>
-      <tr><td>DataLoader, augmentation on the CPU, 0 workers</td><td>8.48</td><td>57%</td></tr>
-      <tr><td>1 worker process</td><td>7.71</td><td>62%</td></tr>
-      <tr><td>2 workers, pinned memory</td><td>5.21</td><td>92%</td></tr>
-      <tr><td>4 workers, pinned memory (unpinned: 6.07)</td><td>5.61</td><td>86%</td></tr>
-      <tr><td>8 workers, pinned memory</td><td>4.97</td><td>97%</td></tr>
-      <tr><td>Data on the GPU as uint8, augmentation on the GPU</td><td><b>4.94</b></td><td><b>97%</b></td></tr>
+      <tr><td>0 workers</td><td>DataLoader, augmentation on the CPU</td><td>8.48</td><td><span class="cx bad">57%</span></td></tr>
+      <tr><td>1 worker</td><td>one worker process</td><td>7.71</td><td><span class="cx bad">62%</span></td></tr>
+      <tr><td>2 workers</td><td>pinned memory</td><td>5.21</td><td><span class="cx mid">92%</span></td></tr>
+      <tr><td>4 workers</td><td>pinned memory (unpinned: 6.07)</td><td>5.61</td><td><span class="cx mid">86%</span></td></tr>
+      <tr><td>8 workers</td><td>pinned memory</td><td>4.97</td><td><span class="cx good">97%</span></td></tr>
+      <tr><td>Data on GPU</td><td>stored as uint8, augmentation on the GPU</td><td class="best"><b>4.94</b></td><td class="best"><b>97%</b></td></tr>
     </tbody>
   </table>
-  <p>With no workers the main process spent 6.2 ms preparing each batch before it could launch the next step, and the GPU sat idle for 43% of the time. One worker produced batches at about the same rate as the main process could, so it helped only a little; with 8 workers in parallel the input kept up and the step ran at the GPU’s speed. Between 2 and 8 workers the differences were a few tenths of a millisecond, close to the run-to-run noise of a 60-step measurement. Pinned (page-locked) memory lets the host-to-device copy run asynchronously with <code>non_blocking=True</code>; it saved 8% at 4 workers. For a dataset that fits in GPU memory, like CIFAR-10 at 150 MB as uint8, the simplest answer is to put it there and augment on the GPU: as fast as 8 workers, with no worker processes at all.</p>
+  </div>
+  <p>Reading the rows from the top:</p>
+  <ul>
+    <li><b>No workers:</b> the main process spent 6.2 ms preparing each batch before it could launch the next step, and the GPU sat idle for 43% of the time.</li>
+    <li><b>One worker</b> produced batches at about the same rate as the main process could, so it helped only a little.</li>
+    <li><b>Eight workers</b> in parallel kept up with the GPU, and the step ran at the GPU’s speed.</li>
+    <li><b>Between 2 and 8 workers</b> the differences were a few tenths of a millisecond, close to the run-to-run noise of a 60-step measurement.</li>
+  </ul>
+  <p>Pinned (page-locked) memory is host memory the operating system will not move, so the copy to the GPU can run asynchronously with <code>non_blocking=True</code>. It saved 8% at 4 workers.</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: enough workers, or keep the data on the GPU</div>
+    <p class="mb0">With CPU augmentation, give the DataLoader enough workers and pinned memory. For a dataset that fits in GPU memory, like CIFAR-10 at 150 MB as uint8, the simplest answer is to put it there and augment on the GPU: as fast as 8 workers, with no worker processes at all.</p>
+  </div></div>
 <pre class="code">loader = <span class="f">DataLoader</span>(ds, batch_size=<span class="m">256</span>, shuffle=<span class="k">True</span>, num_workers=<span class="m">8</span>, pin_memory=<span class="k">True</span>,
                     persistent_workers=<span class="k">True</span>, prefetch_factor=<span class="m">4</span>)
 <span class="k">for</span> xb, yb <span class="k">in</span> loader:
     xb = xb.<span class="f">to</span>(<span class="s">"cuda"</span>, non_blocking=<span class="k">True</span>)        <span class="c"># overlaps the copy with GPU work; needs pinned memory</span></pre>
 
   <h2>The layout and precision rungs</h2>
-  <p>Row 4’s slowdown comes from the memory layout, the order in which a 4-D image tensor’s elements sit in memory. NCHW stores each channel as a full image; channels-last (NHWC) stores the channels of each pixel together, which is what tensor-core convolution kernels read most efficiently. Measured on this step: channels-last made fp32 3.4 times slower (39.7 ms against 11.7) and cut bf16’s step by 31% (4.80 ms against 6.93). The trap is that the layout can change without anyone asking. Feeding channels-last <i>data</i> into an NCHW model gave 39.9 ms, the same slow path, because convolution outputs follow their input’s layout, so one tensor converts the whole network. That is exactly how a <code>permute</code> without <code>.contiguous()</code> in a data loader made Chapter 21’s first fp32 timings four times too slow. When a timing looks wrong, check <code>x.is_contiguous()</code> and <code>x.is_contiguous(memory_format=torch.channels_last)</code> on the input.</p>
-  <p><code>torch.backends.cudnn.benchmark = True</code> makes cuDNN time every available convolution algorithm on the first call for each input shape and keep the fastest. Here it changed nothing (11.69 → 11.70 ms): the default heuristic already chose well for these common shapes. It is worth trying for unusual shapes, and it hurts when input shapes keep changing, because every new shape is benchmarked again.</p>
+  <p>Row 4’s slowdown comes from the <b>memory layout</b>: the order in which a 4-D image tensor’s elements sit in memory.</p>
+  <ul>
+    <li><b>NCHW</b> (the default) stores each channel as a full image.</li>
+    <li><b>Channels-last (NHWC)</b> stores the channels of each pixel together, which is what tensor-core convolution kernels read most efficiently.</li>
+  </ul>
+  <p>Which one is faster depends on the precision. Measured on this step:</p>
+  <div class="table-wrap">
+  <table class="t cmp">
+    <thead><tr><th>Precision</th><th>NCHW</th><th>Channels-last</th><th>Effect</th></tr></thead>
+    <tbody>
+      <tr><td>fp32</td><td>11.7 ms</td><td>39.7 ms</td><td><span class="cx bad">3.4× slower</span></td></tr>
+      <tr><td>bf16</td><td>6.93 ms</td><td>4.80 ms</td><td><span class="cx good">31% faster</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <h3>The layout can change without anyone asking</h3>
+  <p>Feeding channels-last <i>data</i> into an NCHW model gave 39.9 ms, the same slow path. Convolution outputs follow their input’s layout, so one tensor converts the whole network.</p>
+  <p>That is exactly how a <code>permute</code> without <code>.contiguous()</code> in a data loader made Chapter 21’s first fp32 timings four times too slow.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">When a timing looks wrong, check the layout</div>
+    <p class="mb0">Check <code>x.is_contiguous()</code> and <code>x.is_contiguous(memory_format=torch.channels_last)</code> on the input.</p>
+  </div></div>
+  <h3>The cuDNN autotuner</h3>
+  <p><code>torch.backends.cudnn.benchmark = True</code> makes cuDNN time every available convolution algorithm on the first call for each input shape, and keep the fastest. Here it changed nothing (11.69 → 11.70 ms): the default heuristic already chose well for these common shapes.</p>
+  <p>It is worth trying for unusual shapes. It hurts when input shapes keep changing, because every new shape is benchmarked again.</p>
 
   <h2>Kernel fusion and torch.compile</h2>
-  <p><code>torch.compile</code> captures the model’s forward and backward computation as a graph and generates new kernels for it. Its main win on a network like this one is <b>fusion</b>: BatchNorm’s normalisation, the ReLU after it and other element-wise operations become one kernel that reads the activation once and writes it once, instead of one round trip to memory per operation. It took the step from 4.80 to 3.86 ms, 20% faster, which is most of the memory-bound half the profile pointed at.</p>
-  <p>The price is compilation. In a fresh process with an empty cache, the first three steps took 15.8 seconds; with the compiled kernels cached on disk from a previous run, 1.7 seconds. On a run of thousands of steps that is nothing, but it dominates a quick experiment, and a model whose input shapes change can trigger recompilation (fix the shapes, or use <code>dynamic=True</code>). On Windows the compiler needs the community <code>triton-windows</code> package; on Linux it works out of the box.</p>
+  <p><code>torch.compile</code> captures the model’s forward and backward computation as a graph and generates new kernels for it. Its main win on a network like this one is <b>fusion</b>.</p>
+  <ul>
+    <li><b>Without fusion,</b> BatchNorm’s normalisation, the ReLU after it and other element-wise operations each make their own round trip to memory.</li>
+    <li><b>With fusion,</b> they become one kernel that reads the activation once and writes it once.</li>
+  </ul>
+  <p>It took the step from 4.80 to 3.86 ms, 20% faster. That is most of the memory-bound half the profile pointed at.</p>
+  <h3>The price is compilation</h3>
+  <p>In a fresh process with an empty cache, the first three steps took 15.8 seconds. With the compiled kernels cached on disk from a previous run, they took 1.7 seconds. On a run of thousands of steps that is nothing, but it dominates a quick experiment.</p>
+  <p>Two more costs to know:</p>
+  <ul>
+    <li><b>Changing shapes:</b> a model whose input shapes change can trigger recompilation. Fix the shapes, or use <code>dynamic=True</code>.</li>
+    <li><b>Windows:</b> the compiler needs the community <code>triton-windows</code> package; on Linux it works out of the box.</li>
+  </ul>
 <pre class="code">model = torch.<span class="f">compile</span>(model)                          <span class="c"># fusion; first steps compile (15.8 s cold, 1.7 s cached)</span>
 model = torch.<span class="f">compile</span>(model, mode=<span class="s">"reduce-overhead"</span>)  <span class="c"># + CUDA graphs: replay the whole step's kernels with one launch</span></pre>
 
   <h2>CUDA graphs and host syncs</h2>
-  <p>Every kernel launch costs the CPU a few microseconds. A <b>CUDA graph</b> records a whole sequence of kernels once and replays it with a single launch, removing that overhead. Here it gained 5% (3.86 → 3.66 ms): with 129 kernels per step and the GPU already 96% busy, launch overhead was small. It matters more with small batches or small models, where the GPU finishes each kernel faster than the CPU can launch the next one. Graphs need fixed shapes and fixed memory addresses, and no CPU-side decisions inside the captured region.</p>
-  <p>The same applies to anything that makes the CPU wait for the GPU. <code>loss.item()</code>, printing a tensor, <code>if tensor &gt; 0:</code> and <code>.cpu()</code> all force a synchronisation: the CPU stops queueing work until the GPU has caught up, and the queue that hides launch latency drains. Calling <code>loss.item()</code> on every step cost 3.5% here (4.79 → 4.96 ms) because the step is GPU-bound and the queue refills quickly; on a CPU-bound step the cost is much larger. Accumulate the loss on the GPU and read it every hundred steps.</p>
+  <p>Every kernel launch costs the CPU a few microseconds. A <b>CUDA graph</b> records a whole sequence of kernels once and replays it with a single launch, removing that overhead.</p>
+  <p>Here it gained 5% (3.86 → 3.66 ms). With 129 kernels per step and the GPU already 96% busy, launch overhead was small. It matters more with small batches or small models, where the GPU finishes each kernel faster than the CPU can launch the next one.</p>
+  <p>Graphs have three requirements: fixed shapes, fixed memory addresses, and no CPU-side decisions inside the captured region.</p>
+  <h3>Host syncs</h3>
+  <p>The same logic applies to anything that makes the CPU wait for the GPU. Each of these forces a <b>synchronisation</b>:</p>
+  <ul>
+    <li><code>loss.item()</code></li>
+    <li>printing a tensor</li>
+    <li><code>if tensor &gt; 0:</code></li>
+    <li><code>.cpu()</code></li>
+  </ul>
+  <p>During a sync the CPU stops queueing work until the GPU has caught up, and the queue that hides launch latency drains. Calling <code>loss.item()</code> on every step cost 3.5% here (4.79 → 4.96 ms). The cost was small because the step is GPU-bound and the queue refills quickly; on a CPU-bound step it is much larger.</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: read the loss rarely</div>
+    <p class="mb0">Accumulate the loss on the GPU and read it every hundred steps.</p>
+  </div></div>
 
   <figure class="flow">
     <ol>
@@ -144,7 +245,10 @@ model = torch.<span class="f">compile</span>(model, mode=<span class="s">"reduce
 
   <div class="callout usecase">
     <div class="ico">🎞️</div>
-    <div class="body"><div class="title">Use case: a video classifier stuck at 40% GPU utilisation</div><p>A team training an action-recognition model sees <code>nvidia-smi</code> report 40% utilisation and plans to buy faster GPUs. A profile shows the GPU idle between steps, waiting on the DataLoader: each sample decodes 16 video frames with a CPU codec and resizes them, about 90 ms per clip, and they were using 4 workers for batches of 32. Raising the workers to 16 helps but saturates the machine’s CPU cores, so they move decoding to the GPU with a hardware video decoder and cache pre-resized clips for the first epochs. Utilisation reaches 95%, and only then does it make sense to try bf16 and torch.compile, which together give a further 1.8 times. Faster GPUs would have sat idle just the same.</p></div>
+    <div class="body"><div class="title">Use case: a video classifier stuck at 40% GPU utilisation</div><p>A team training an action-recognition model sees <code>nvidia-smi</code> report 40% utilisation and plans to buy faster GPUs.</p>
+      <p>A profile shows the GPU idle between steps, waiting on the DataLoader. Each sample decodes 16 video frames with a CPU codec and resizes them, about 90 ms per clip, and they were using 4 workers for batches of 32.</p>
+      <p>Raising the workers to 16 helps but saturates the machine’s CPU cores. So they move decoding to the GPU with a hardware video decoder, and cache pre-resized clips for the first epochs.</p>
+      <p class="mb0">Utilisation reaches 95%. Only then does it make sense to try bf16 and torch.compile, which together give a further 1.8 times. Faster GPUs would have sat idle just the same.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -159,9 +263,9 @@ model = torch.<span class="f">compile</span>(model, mode=<span class="s">"reduce
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> Your training step is slow. How do you find out why?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>First time it properly: warm-up steps, then many steps with <code>torch.cuda.synchronize()</code> before reading the clock. Then profile a few steps with torch.profiler and look at two things: how much of the step the GPU is busy, and which operations take its time. If the GPU is mostly idle, the bottleneck is the input pipeline or CPU overhead: in a measured case, CPU augmentation with no workers left the GPU idle 43% of the time, and 8 workers fixed it. If the GPU is busy, I reduce its work: bf16, the right memory layout, and torch.compile to fuse memory-bound operations. Then I measure again, because the bottleneck moves.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>First, time it properly: warm-up steps, then many steps with <code>torch.cuda.synchronize()</code> before reading the clock. Then profile a few steps with torch.profiler and look at two things: how much of the step the GPU is busy, and which operations take its time.</p><p>If the GPU is mostly idle, the bottleneck is the input pipeline or CPU overhead. In a measured case, CPU augmentation with no workers left the GPU idle 43% of the time, and 8 workers fixed it.</p><p>If the GPU is busy, I reduce its work: bf16, the right memory layout, and torch.compile to fuse memory-bound operations. Then I measure again, because the bottleneck moves.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> What does torch.compile actually speed up, and when would CUDA graphs help more?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Mostly memory-bound operations. A profile of a CNN step showed about half the GPU time in BatchNorm, ReLU and pooling, each of which reads and writes a whole activation tensor; compile fuses chains of them into one kernel that reads and writes once, which gave 20% there. It does little for the big matmuls and convolutions, which already run optimised library kernels. CUDA graphs remove CPU launch overhead by replaying the step’s kernels with one launch; that gave only 5% because the GPU was 96% busy, but on small batches or small models, where the GPU outruns the CPU, it can matter far more. Both have costs: compile time, 15.8 s cold in my run, and the need for static shapes.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Mostly memory-bound operations. A profile of a CNN step showed about half the GPU time in BatchNorm, ReLU and pooling, each of which reads and writes a whole activation tensor. Compile fuses chains of them into one kernel that reads and writes once, which gave 20% there. It does little for the big matmuls and convolutions, which already run optimised library kernels.</p><p>CUDA graphs remove CPU launch overhead by replaying the step’s kernels with one launch. That gave only 5% because the GPU was 96% busy, but on small batches or small models, where the GPU outruns the CPU, it can matter far more.</p><p>Both have costs: compile time (15.8 s cold in my run) and the need for static shapes.</p></div></details>
   </div></div>
 
   <div class="takeaways">

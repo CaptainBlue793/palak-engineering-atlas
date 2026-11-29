@@ -24,8 +24,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 37</span><span class="pill">Expert</span><span class="pill">⏱ 50 min</span></div>
     <h1>Custom Ops: <span class="grad">autograd.Function &amp; Triton Kernels</span></h1>
-    <p class="lead">Most models are built entirely from PyTorch’s operations, and autograd derives every backward pass for you. Two situations push you past that. Sometimes the backward pass you want is not the true derivative (a straight-through estimator for rounding), or the automatic one keeps more memory than necessary. And sometimes no fast kernel exists for the computation you need, so a chain of small operations each reads and writes the whole tensor. The first is solved with <code>torch.autograd.Function</code>, the second with a GPU kernel, and <b>Triton</b> lets you write one in Python.</p>
-    <p class="lead">This chapter writes both and tests them the way a library would. A hand-written SiLU kept 256 MB less memory than the composite version, and ran slower than it, because three separate PyTorch kernels in a custom backward are not one fused kernel. <code>gradcheck</code> passed the correct backward and caught a single flipped sign. A Triton row softmax matched <code>torch.softmax</code> to 10⁻⁸ and reached its speed on wide rows. A fused bias + GELU kernel, forward and backward, was 25% faster than eager PyTorch and slightly faster than <code>torch.compile</code>, and saved no intermediate tensor at all.</p>
+    <p class="lead">Most models are built entirely from PyTorch’s operations, and autograd derives every backward pass for you. Two situations push you past that: you want a different backward pass than autograd would derive, or no fast kernel exists for the computation you need.</p>
+    <p class="lead">The first is solved with <code>torch.autograd.Function</code>; the second with a GPU kernel, which <b>Triton</b> lets you write in Python. This chapter writes both, and tests them the way a library would: for correctness, for memory and for speed.</p>
     <ul class="objectives">
       <li><span>Write a custom forward and backward with torch.autograd.Function and choose what to save</span></li>
       <li><span>Use a backward that is not the true gradient, such as a straight-through estimator</span></li>
@@ -39,13 +39,38 @@
     <div class="ico">📚</div>
     <div class="body"><div class="title">What you need before this chapter</div>
       <ul class="mb0">
-        <li><b>How autograd records and replays operations:</b> <a href="03-autograd-from-scratch.html">Chapter 3</a> and <a href="p4-pytorch-modules-and-autograd.html">P4</a>. <b>Bandwidth-bound vs compute-bound kernels:</b> <a href="p7-the-gpu-for-deep-learning.html">P7</a>. <b>Fusion and torch.compile:</b> <a href="22-making-training-fast.html">Chapter 22</a>. <b>Straight-through estimators in use:</b> <a href="32-pruning-quantisation-and-distillation.html">Chapter 32</a>.</li>
+        <li><b>How autograd records and replays operations:</b> <a href="03-autograd-from-scratch.html">Chapter 3</a> and <a href="p4-pytorch-modules-and-autograd.html">P4</a></li>
+        <li><b>Bandwidth-bound vs compute-bound kernels:</b> <a href="p7-the-gpu-for-deep-learning.html">P7</a></li>
+        <li><b>Fusion and torch.compile:</b> <a href="22-making-training-fast.html">Chapter 22</a></li>
+        <li><b>Straight-through estimators in use:</b> <a href="32-pruning-quantisation-and-distillation.html">Chapter 32</a></li>
       </ul>
     </div>
   </div>
 
+  <div class="callout house">
+    <div class="ico">🧪</div>
+    <div class="body"><div class="title">The experiment behind this chapter</div>
+      <p>Custom autograd Functions and Triton kernels, each checked against PyTorch’s own version.</p>
+      <ul>
+        <li><b>Why you might need one:</b> sometimes the backward pass you want is not the true derivative (a straight-through estimator for rounding), or the automatic one keeps more memory than necessary.</li>
+        <li><b>Why you might need a kernel:</b> sometimes a chain of small operations each reads and writes the whole tensor, because no single fast kernel exists.</li>
+        <li><b>What was measured:</b> memory held for the backward pass, gradient correctness, and speed as achieved memory bandwidth.</li>
+      </ul>
+      <p>What it found:</p>
+      <ul class="mb0">
+        <li>A hand-written SiLU kept 256 MB less memory than the composite version, but ran slower than it: three separate PyTorch kernels in a custom backward are not one fused kernel.</li>
+        <li><code>gradcheck</code> passed the correct backward and caught a single flipped sign.</li>
+        <li>A Triton row softmax matched <code>torch.softmax</code> to 10⁻⁸ and reached its speed on wide rows.</li>
+        <li>A fused bias + GELU kernel, forward and backward, was 25% faster than eager PyTorch and slightly faster than <code>torch.compile</code>, and saved no intermediate tensor at all.</li>
+      </ul>
+    </div>
+  </div>
   <h2>torch.autograd.Function</h2>
-  <p>A custom Function is a pair of static methods. <code>forward</code> computes the output from plain tensors and stores in <code>ctx</code> whatever the backward will need; <code>backward</code> receives the gradient of the loss with respect to the output and returns one gradient per input. Autograd treats the pair as a single node in its graph and never looks inside.</p>
+  <p>A custom Function is a pair of static methods that autograd treats as a single node in its graph, without looking inside:</p>
+  <ul>
+    <li><b><code>forward</code></b> computes the output from plain tensors, and stores in <code>ctx</code> whatever the backward will need.</li>
+    <li><b><code>backward</code></b> receives the gradient of the loss with respect to the output, and returns one gradient per input.</li>
+  </ul>
 <pre class="code"><span class="k">class</span> <span class="t">SiLU</span>(torch.autograd.Function):                      <span class="c"># x · sigmoid(x)</span>
     <span class="k">@staticmethod</span>
     <span class="k">def</span> <span class="f">forward</span>(ctx, x):
@@ -55,33 +80,53 @@
     <span class="k">def</span> <span class="f">backward</span>(ctx, g):
         (x,) = ctx.saved_tensors; s = torch.<span class="f">sigmoid</span>(x)     <span class="c"># ...and recompute sigmoid here</span>
         <span class="k">return</span> g * s * (<span class="m">1</span> + x * (<span class="m">1</span> - s))</pre>
-  <p>Written as plain operations, <code>x * torch.sigmoid(x)</code> makes autograd save both x and sigmoid(x), because the multiply needs both for its backward. The custom version saves only x and recomputes the sigmoid. Measured on 67 million elements:</p>
+  <p>Written as plain operations, <code>x * torch.sigmoid(x)</code> makes autograd save both x and sigmoid(x), because the multiply needs both for its backward. The custom version saves only x and recomputes the sigmoid. Three versions measured on 67 million elements: the composite <code>x * torch.sigmoid(x)</code>, the custom Function above, and PyTorch’s built-in:</p>
   <table class="t cmp">
     <thead><tr><th>SiLU implementation</th><th>Extra memory held for backward</th><th>Forward + backward</th></tr></thead>
     <tbody>
-      <tr><td>Composite <code>x * torch.sigmoid(x)</code></td><td>256 MB (the sigmoid output)</td><td>5.87 ms</td></tr>
-      <tr><td>Custom Function, saves x only</td><td><b>0 MB</b></td><td>6.98 ms</td></tr>
+      <tr><td>Composite</td><td>256 MB (the sigmoid output)</td><td>5.87 ms</td></tr>
+      <tr><td>Custom Function</td><td><b>0 MB</b></td><td>6.98 ms</td></tr>
       <tr><td>Built-in <code>F.silu</code></td><td>0 MB</td><td><b>1.78 ms</b></td></tr>
     </tbody>
   </table>
-  <p>The custom Function bought its memory saving with time: its backward runs several separate kernels (sigmoid, subtract, multiply, add, multiply), each reading and writing the full tensor, and recomputing the sigmoid adds one more pass. The built-in <code>F.silu</code> is a single fused CUDA kernel in each direction, and was more than three times faster than either. A custom Function changes <i>what</i> is computed and saved; it does not make the arithmetic faster. That takes a kernel.</p>
+  <p>The custom Function bought its memory saving with time. Its backward runs several separate kernels (sigmoid, subtract, multiply, add, multiply), each reading and writing the full tensor, and recomputing the sigmoid adds one more pass. The built-in <code>F.silu</code> is a single fused CUDA kernel in each direction, and was more than three times faster than either.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">A custom Function is not a speed tool</div>
+    <p class="mb0">It changes <i>what</i> is computed and saved; it does not make the arithmetic faster. That takes a kernel.</p>
+  </div></div>
 
   <h2>Custom backward passes</h2>
-  <p>The backward does not have to be the true derivative. Rounding has a derivative of zero almost everywhere, so a network that rounds its weights in the forward pass (quantisation-aware training, Chapter 32) would never learn. A <b>straight-through estimator</b> rounds in the forward pass and passes the gradient through unchanged:</p>
+  <p>The backward does not have to be the true derivative. Rounding, for example, has a derivative of zero almost everywhere, so a network that rounds its weights in the forward pass (quantisation-aware training, Chapter 32) would never learn.</p>
+  <p>A <b>straight-through estimator</b> rounds in the forward pass and passes the gradient through unchanged:</p>
 <pre class="code"><span class="k">class</span> <span class="t">RoundSTE</span>(torch.autograd.Function):
     <span class="k">@staticmethod</span>
     <span class="k">def</span> <span class="f">forward</span>(ctx, x): <span class="k">return</span> torch.<span class="f">round</span>(x)
     <span class="k">@staticmethod</span>
     <span class="k">def</span> <span class="f">backward</span>(ctx, g): <span class="k">return</span> g                   <span class="c"># pretend rounding was the identity</span></pre>
-  <p>For three weights through <code>2 · round(w)</code>, the true gradient was [0, 0, 0] and the straight-through one [2, 2, 2]. Gradient reversal layers, clipped or rescaled gradients and custom numerically stable formulas are written the same way.</p>
-  <p>Because a hand-written backward is easy to get subtly wrong, test it. <code>torch.autograd.gradcheck</code> compares the analytical backward with central finite differences, element by element, and needs float64 so that the finite differences are accurate (P2):</p>
+  <p>For three weights through <code>2 · round(w)</code>, the true gradient was [0, 0, 0] and the straight-through one [2, 2, 2]. Other custom backwards are written the same way:</p>
+  <ul>
+    <li>gradient reversal layers;</li>
+    <li>clipped or rescaled gradients;</li>
+    <li>custom, numerically stable formulas.</li>
+  </ul>
+  <h3>Testing a hand-written backward</h3>
+  <p>A hand-written backward is easy to get subtly wrong, so test it. <code>torch.autograd.gradcheck</code> compares the analytical backward with central finite differences, element by element. It needs float64, so that the finite differences are accurate (P2):</p>
 <pre class="code">x = torch.<span class="f">randn</span>(<span class="m">64</span>, dtype=torch.float64, requires_grad=<span class="k">True</span>)
 torch.autograd.<span class="f">gradcheck</span>(SiLU.apply, (x,))              <span class="c"># True</span>
 torch.autograd.<span class="f">gradcheck</span>(BadSiLU.apply, (x,), raise_exception=<span class="k">False</span>)   <span class="c"># False: (1 - s) written as s</span></pre>
-  <p>The correct version passed; a copy with one sign flipped, <code>x · s</code> in place of <code>x · (1 − s)</code>, failed. That bug would not crash or produce NaNs. A network using it would still train, more slowly, which is exactly the kind of bug Chapter 39 shows going unnoticed.</p>
+  <p>The correct version passed. A copy with one sign flipped, <code>x · s</code> in place of <code>x · (1 − s)</code>, failed.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">A wrong backward trains silently</div>
+    <p class="mb0">That bug would not crash or produce NaNs. A network using it would still train, only more slowly: exactly the kind of bug Chapter 39 shows going unnoticed.</p>
+  </div></div>
 
   <h2>A Triton kernel</h2>
-  <p>Triton (Tillet et al., 2019) is a language for GPU kernels embedded in Python. A kernel is a function run by many <b>programs</b> in parallel; each program handles one block of elements, loads them from GPU memory into registers with <code>tl.load</code>, computes, and writes back with <code>tl.store</code>. A mask stops the last block reading past the end. Triton compiles the function for the GPU on its first call.</p>
+  <p>Triton (Tillet et al., 2019) is a language for GPU kernels embedded in Python. A kernel is a function run by many <b>programs</b> in parallel. Each program:</p>
+  <ol>
+    <li>handles one block of elements;</li>
+    <li>loads them from GPU memory into registers with <code>tl.load</code>;</li>
+    <li>computes;</li>
+    <li>writes the results back with <code>tl.store</code>.</li>
+  </ol>
+  <p>A mask stops the last block reading past the end. Triton compiles the function for the GPU on its first call.</p>
 <pre class="code"><span class="k">@triton.jit</span>
 <span class="k">def</span> <span class="f">add_kernel</span>(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
     pid = tl.<span class="f">program_id</span>(<span class="m">0</span>)                                <span class="c"># which block am I?</span>
@@ -89,7 +134,7 @@ torch.autograd.<span class="f">gradcheck</span>(BadSiLU.apply, (x,), raise_excep
     tl.<span class="f">store</span>(out_ptr + offs, tl.<span class="f">load</span>(x_ptr + offs, mask=mask) + tl.<span class="f">load</span>(y_ptr + offs, mask=mask), mask=mask)
 
 add_kernel[(triton.<span class="f">cdiv</span>(n, <span class="m">1024</span>),)](x, y, out, n, BLOCK=<span class="m">1024</span>)    <span class="c"># one program per 1,024 elements</span></pre>
-  <p>An addition does almost no arithmetic per byte moved, so its speed is the memory bandwidth it achieves, counted here as three tensors (two read, one written) per call:</p>
+  <p>An addition does almost no arithmetic per byte moved, so its speed is the memory bandwidth it achieves. Bandwidth here counts three tensors per call: two read, one written.</p>
   <table class="t cmp">
     <thead><tr><th>Elements</th><th>Triton add</th><th>PyTorch <code>a + b</code></th></tr></thead>
     <tbody>
@@ -99,7 +144,14 @@ add_kernel[(triton.<span class="f">cdiv</span>(n, <span class="m">1024</span>),)
       <tr><td>134,217,728 (1.6 GB moved)</td><td>779 GB/s</td><td>778 GB/s</td></tr>
     </tbody>
   </table>
-  <p>On large tensors the 30-line Triton kernel matched PyTorch’s and reached about 780 GB/s, 87% of the card’s rated 896 GB/s. Small tensors are dominated by the fixed cost of launching a kernel, where PyTorch’s launch path is cheaper than Triton’s Python-side one. The middle row exceeds the rated bandwidth because 12 MB fits in the GPU’s 48 MB L2 cache, so repeated calls never reach main memory: one reason benchmarks should use realistic sizes.</p>
+  <p>On large tensors, the 30-line Triton kernel matched PyTorch’s and reached about 780 GB/s, 87% of the card’s rated 896 GB/s. The other rows have their own explanations:</p>
+  <ul>
+    <li><b>Small tensors</b> are dominated by the fixed cost of launching a kernel, and PyTorch’s launch path is cheaper than Triton’s Python-side one.</li>
+    <li><b>The 12 MB row</b> exceeds the rated bandwidth, because 12 MB fits in the GPU’s 48 MB L2 cache. Repeated calls never reach main memory.</li>
+  </ul>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: benchmark at realistic sizes</div>
+    <p class="mb0">A tensor that fits in cache reports bandwidth the real model will never see. Use the sizes your model actually runs.</p>
+  </div></div>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Kernel lab</span><span class="p-tag">Measured on an RTX 5070 Ti</span></div>
@@ -120,7 +172,7 @@ add_kernel[(triton.<span class="f">cdiv</span>(n, <span class="m">1024</span>),)
   </div>
 
   <h2>Fusing an operation</h2>
-  <p>Softmax over each row of a matrix is three passes in plain PyTorch (max, exponentials and sum, divide) or five separate kernels written naively. A Triton kernel can give each row to one program, keep the whole row in registers, and read and write it exactly once:</p>
+  <p>Fusing means doing several operations in one kernel, so the data is read and written once instead of once per operation. Softmax over each row of a matrix is three passes in plain PyTorch (max; exponentials and sum; divide), or five separate kernels written naively. A Triton kernel can give each row to one program, keep the whole row in registers, and read and write it exactly once:</p>
 <pre class="code"><span class="k">@triton.jit</span>
 <span class="k">def</span> <span class="f">softmax_kernel</span>(x_ptr, out_ptr, stride, n_cols, BLOCK: tl.constexpr):
     row = tl.<span class="f">program_id</span>(<span class="m">0</span>); offs = tl.<span class="f">arange</span>(<span class="m">0</span>, BLOCK); mask = offs &lt; n_cols
@@ -136,20 +188,56 @@ add_kernel[(triton.<span class="f">cdiv</span>(n, <span class="m">1024</span>),)
       <tr><td>Naive + <code>torch.compile</code></td><td>976</td><td>889</td><td>754</td><td>414</td></tr>
     </tbody>
   </table>
-  <p>The Triton kernel agreed with <code>torch.softmax</code> to within 3 × 10⁻⁸ and was as fast or slightly faster from 1,024 columns up; the naive five-kernel version moved the data five times and ran at a quarter of the speed. <code>torch.compile</code> fused the naive code well at moderate widths but fell to 414 GB/s on the widest rows, where its generated kernel no longer kept a row in registers. On the narrowest rows PyTorch’s hand-tuned kernel, which packs several short rows into one program, was best. A one-row-per-program design is simple, not universal.</p>
-  <p>The same idea, for an operation PyTorch has no single kernel for: adding a bias and applying GELU, the pattern after every feed-forward layer in a transformer. Eager PyTorch writes x + b to memory, saves it for the backward, then reads it again for the GELU. A fused kernel computes both in registers, and its backward kernel recomputes x + b instead of loading a saved copy. Wrapped in an autograd.Function, its outputs matched PyTorch’s to 4.8 × 10⁻⁷, its input gradients to 6.9 × 10⁻⁶ and its bias gradient to a relative 2.2 × 10⁻⁷:</p>
+  <p>The Triton kernel agreed with <code>torch.softmax</code> to within 3 × 10⁻⁸. Across the widths:</p>
+  <ul>
+    <li><b>Triton</b> was as fast as <code>torch.softmax</code> or slightly faster from 1,024 columns up.</li>
+    <li><b>The naive five-kernel version</b> moved the data five times and ran at a quarter of the speed.</li>
+    <li><b><code>torch.compile</code></b> fused the naive code well at moderate widths, but fell to 414 GB/s on the widest rows, where its generated kernel no longer kept a row in registers.</li>
+    <li><b>On the narrowest rows,</b> PyTorch’s hand-tuned kernel, which packs several short rows into one program, was best.</li>
+  </ul>
+  <p>A one-row-per-program design is simple, not universal.</p>
+  <h3>Fusing bias and GELU</h3>
+  <p>The same idea works for an operation PyTorch has no single kernel for: adding a bias and applying GELU, the pattern after every feed-forward layer in a transformer.</p>
+  <ul>
+    <li><b>Eager PyTorch</b> writes x + b to memory, saves it for the backward, then reads it again for the GELU.</li>
+    <li><b>A fused kernel</b> computes both in registers, and its backward kernel recomputes x + b instead of loading a saved copy.</li>
+  </ul>
+  <p>Wrapped in an autograd.Function, the fused kernel’s outputs matched PyTorch’s to 4.8 × 10⁻⁷, its input gradients to 6.9 × 10⁻⁶, and its bias gradient to a relative 2.2 × 10⁻⁷. The Triton row below is the fused kernel with its custom backward:</p>
   <table class="t cmp">
     <thead><tr><th>Bias + GELU, 67M elements</th><th>Forward + backward</th><th>Extra memory saved for backward</th></tr></thead>
     <tbody>
       <tr><td>Eager PyTorch</td><td>2.73 ms</td><td>256 MB</td></tr>
       <tr><td><code>torch.compile</code></td><td>2.14 ms</td><td>–</td></tr>
-      <tr><td><b>Triton, fused, with a custom backward</b></td><td><b>2.04 ms</b></td><td><b>0 MB</b></td></tr>
+      <tr><td><b>Triton, fused</b></td><td><b>2.04 ms</b></td><td><b>0 MB</b></td></tr>
     </tbody>
   </table>
-  <p>The hand-written kernel was 25% faster than eager and 5% faster than what the compiler generated, and kept nothing beyond its inputs. For most code <code>torch.compile</code> gets close to a hand-written kernel at no effort, and that is where to start. Hand-written kernels earn their keep for operations used billions of times (attention, normalisation, optimiser updates), where a few percent and a few hundred megabytes matter, and for algorithms a compiler cannot discover, such as FlashAttention’s tiling.</p>
+  <p>The hand-written kernel was 25% faster than eager and 5% faster than what the compiler generated, and kept nothing beyond its inputs.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: start with torch.compile</div>
+    <p>For most code, <code>torch.compile</code> gets close to a hand-written kernel at no effort, and that is where to start. Hand-written kernels earn their keep in two cases:</p>
+    <ul class="mb0">
+      <li>operations used billions of times (attention, normalisation, optimiser updates), where a few percent and a few hundred megabytes matter;</li>
+      <li>algorithms a compiler cannot discover, such as FlashAttention’s tiling.</li>
+    </ul>
+  </div></div>
 
   <h2>Testing gradients and speed</h2>
-  <p>A custom op needs the same tests as a library function. Correctness: compare the forward with a reference implementation on random inputs, including awkward sizes that are not multiples of the block; compare the backward with autograd on the reference, and run gradcheck in float64 where the kernel supports it. Speed: warm up first (the first Triton call compiles), synchronise before reading the clock, use sizes from the real model rather than ones that fit in cache, and report bandwidth or FLOP/s so the number can be compared with the hardware’s limit. A kernel at 87% of peak bandwidth has little left to gain; one at 20% has a bug or a bad memory access pattern.</p>
+  <p>A custom op needs the same tests as a library function, for both correctness and speed.</p>
+  <p><b>Correctness:</b></p>
+  <ul>
+    <li>Compare the forward with a reference implementation on random inputs, including awkward sizes that are not multiples of the block.</li>
+    <li>Compare the backward with autograd on the reference.</li>
+    <li>Run gradcheck in float64 where the kernel supports it.</li>
+  </ul>
+  <p><b>Speed:</b></p>
+  <ul>
+    <li>Warm up first: the first Triton call compiles.</li>
+    <li>Synchronise before reading the clock.</li>
+    <li>Use sizes from the real model, not ones that fit in cache.</li>
+    <li>Report bandwidth or FLOP/s, so the number can be compared with the hardware’s limit.</li>
+  </ul>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: judge a kernel against the hardware</div>
+    <p class="mb0">A kernel at 87% of peak bandwidth has little left to gain. One at 20% has a bug or a bad memory access pattern.</p>
+  </div></div>
 
   <figure class="flow">
     <ol>
@@ -164,7 +252,7 @@ add_kernel[(triton.<span class="f">cdiv</span>(n, <span class="m">1024</span>),)
 
   <div class="callout usecase">
     <div class="ico">🧬</div>
-    <div class="body"><div class="title">Use case: a custom loss for a protein-structure model</div><p>A research team’s loss compares predicted and true atom positions with a function over every pair of residues. Written in PyTorch it creates a residues × residues × 3 tensor and several intermediate copies, and at 1,000 residues training runs out of memory. They first try <code>torch.compile</code>, which fuses some of it but still materialises the pairwise tensor. They then write the loss as a Triton kernel that processes tiles of residue pairs in registers and accumulates the sum, with a second kernel for the backward, wrapped in an autograd.Function. Before using it they compare it with the PyTorch version on 200 random small inputs, forward and backward, and run gradcheck in float64 on tiny ones. Memory for the loss falls from 11 GB to under 100 MB.</p></div>
+    <div class="body"><div class="title">Use case: a custom loss for a protein-structure model</div><p>A research team’s loss compares predicted and true atom positions with a function over every pair of residues. Written in PyTorch, it creates a residues × residues × 3 tensor and several intermediate copies, and at 1,000 residues training runs out of memory.</p><p>They first try <code>torch.compile</code>, which fuses some of it but still materialises the pairwise tensor. They then write the loss as a Triton kernel that processes tiles of residue pairs in registers and accumulates the sum, with a second kernel for the backward, wrapped in an autograd.Function.</p><p>Before using it, they compare it with the PyTorch version on 200 random small inputs, forward and backward, and run gradcheck in float64 on tiny ones. Memory for the loss falls from 11 GB to under 100 MB.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -179,9 +267,9 @@ add_kernel[(triton.<span class="f">cdiv</span>(n, <span class="m">1024</span>),)
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> When would you write a custom torch.autograd.Function?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>When I need a backward that autograd would not produce: a straight-through estimator for rounding, where the true gradient is zero; gradient reversal; or a more stable formula. Or when the automatic backward saves too much: a SiLU written as x times sigmoid(x) saves the sigmoid output, 256 MB on a 67-million-element tensor, while a custom Function can save only x and recompute. It is not a speed tool by itself: that custom SiLU was slower than the composite one, and the built-in fused F.silu was three times faster than both. I always check a custom backward with gradcheck in float64; it caught a single flipped sign in my test.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>When I need a backward that autograd would not produce: a straight-through estimator for rounding, where the true gradient is zero; gradient reversal; or a more stable formula. Or when the automatic backward saves too much: a SiLU written as x times sigmoid(x) saves the sigmoid output, 256 MB on a 67-million-element tensor, while a custom Function can save only x and recompute.</p><p>It is not a speed tool by itself. That custom SiLU was slower than the composite one, and the built-in fused F.silu was three times faster than both.</p><p>I always check a custom backward with gradcheck in float64; it caught a single flipped sign in my test.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> How do you know whether a kernel you wrote is any good?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Compare it with the hardware limit, not just with another implementation. Element-wise and reduction kernels are bandwidth-bound, so I count the bytes read and written and divide by the time: my Triton vector add and row softmax reached about 760 to 780 GB/s on large tensors, 85 to 87% of the card’s 896 GB/s, so there was little left to gain. I test on realistic sizes, because a 12 MB tensor sat in the 48 MB L2 cache and showed more than the rated bandwidth. I warm up first, since the first Triton call compiles, and synchronise before timing. And I compare against torch.compile, which got within 5% of my fused bias plus GELU kernel without any effort.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Compare it with the hardware limit, not just with another implementation. Element-wise and reduction kernels are bandwidth-bound, so I count the bytes read and written and divide by the time. My Triton vector add and row softmax reached about 760 to 780 GB/s on large tensors, 85 to 87% of the card’s 896 GB/s, so there was little left to gain.</p><p>I test on realistic sizes, because a 12 MB tensor sat in the 48 MB L2 cache and showed more than the rated bandwidth. I warm up first, since the first Triton call compiles, and synchronise before timing.</p><p>And I compare against torch.compile, which got within 5% of my fused bias plus GELU kernel without any effort.</p></div></details>
   </div></div>
 
   <div class="takeaways">
