@@ -42,8 +42,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 20</span><span class="pill">Intermediate</span><span class="pill">⏱ 50 min</span></div>
     <h1>WAL &amp; Crash <span class="grad">Recovery</span></h1>
-    <p class="lead">A database server can lose power at any instant, halfway through a transaction, halfway through writing one page. When it starts again, every transaction that was told "committed" must be there in full, and no trace of a transaction that wasn't may be visible, although at the moment of the crash the data files held some mixture of old pages and new.</p>
-    <p class="lead">One mechanism achieves this, and replication, backups and point-in-time recovery are all built on the same mechanism: the <b>write-ahead log</b>. <a href="10-transactions-acid.html">Chapter 10</a> gave the rule that COMMIT waits for the log. This chapter covers what is in the log, how a checkpoint bounds the work of recovery, how recovery decides what to replay, and one subtle cost, full-page writes, that shapes how much log a database produces.</p>
+    <p class="lead">A database server can lose power at any instant, even halfway through writing one page. When it restarts, every transaction that was told "committed" must be there in full, and no trace of any other transaction may be visible. Yet at the moment of the crash, the data files held a mixture of old pages and new.</p>
+    <p class="lead">One mechanism achieves this, the <b>write-ahead log</b>, and replication, backups and point-in-time recovery are built on it too. This chapter covers what is in the log, how a checkpoint bounds recovery, how recovery decides what to replay, and full-page writes, a subtle cost that shapes how much log a database produces.</p>
     <ul class="objectives">
       <li><span>State the two write-ahead rules, and what each one guarantees</span></li>
       <li><span>Explain what a log record and an LSN are, and how a page's LSN is used in recovery</span></li>
@@ -66,7 +66,13 @@
   </div>
 
   <h2>Why write-ahead</h2>
-  <p>A transaction changes pages in the buffer pool. Those pages reach the data files later, in whatever order suits the background writer and the checkpointer. So at any moment the files on disk are not a consistent state of the database. Some pages hold changes from transactions that haven't committed, and some lack changes from transactions that have. Two rules make this safe.</p>
+  <p>The write-ahead log lets the data files fall behind safely. <a href="10-transactions-acid.html">Chapter 10</a> gave the rule that COMMIT waits for the log; this section shows why that rule, and one more, are enough.</p>
+  <p>A transaction changes pages in the buffer pool. Those pages reach the data files later, in whatever order suits the background writer and the checkpointer. So at any moment the files on disk are not a consistent state of the database:</p>
+  <ul>
+    <li>some pages hold changes from transactions that haven't committed;</li>
+    <li>some pages lack changes from transactions that have.</li>
+  </ul>
+  <p>Two rules make this safe.</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>Rule</th><th>Statement</th><th>What it guarantees</th></tr></thead>
@@ -76,7 +82,10 @@
       </tbody>
     </table>
   </div>
-  <p>With those two rules the data files need never be up to date. The log is the authoritative record, and the data files are a cache of its effects that happens to be stored on disk. Writing the log costs little, since it is one file written in sequence. Writing pages as they changed would be scattered and slow, and under these rules it can be left for later.</p>
+  <p>With those two rules the data files need never be up to date. The log is the authoritative record, and the data files are a cache of its effects that happens to be stored on disk.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">Why this is fast as well as safe</div>
+    <p class="mb0">Writing the log costs little, since it is one file written in sequence. Writing pages as they changed would be scattered and slow, and under these rules it can be left for later.</p>
+  </div></div>
 
   <h2>Log records and LSNs</h2>
   <p>The log is a sequence of records, each describing one small physical change: "in this file, on this page, at this offset, insert these bytes". A record's position in the log, counted in bytes from the beginning, is its <b>log sequence number</b>, or LSN. An LSN only ever increases, so it works as a clock for the whole database.</p>
@@ -86,16 +95,30 @@ rmgr: Btree   len: 64   tx: 8841  lsn: <span class="m">0/3A4F2C58</span>  desc: 
 rmgr: Heap    len: 71   tx: 8841  lsn: <span class="m">0/3A4F2C98</span>  desc: <span class="k">UPDATE</span> off 4 …  blkref #0: rel 1663/16384/16412 blk 9031
 rmgr: Btree   len: 64   tx: 8841  lsn: <span class="m">0/3A4F2CE0</span>  desc: <span class="k">INSERT_LEAF</span> off 17, blkref #0: rel 1663/16384/16420 blk 870
 rmgr: Transaction len: 34 tx: 8841  lsn: <span class="m">0/3A4F2D20</span>  desc: <span class="k">COMMIT</span> 2026-10-07 09:14:02.118 UTC</pre>
-  <p>That is the transfer of <a href="10-transactions-acid.html">Chapter 10</a> as the log sees it: two row updates, the two index entries they required, and a commit, in 304 bytes. Every page records, in its header, the LSN of the last log record that changed it (<a href="11-pages-heap-files.html">Chapter 11</a>). That one field does two jobs. Before writing a page out, the buffer manager checks that the log has been flushed at least as far as the page's LSN, which enforces the first rule. And during recovery, comparing a record's LSN with the page's LSN says whether the page already contains that change.</p>
+  <p>That is the transfer of <a href="10-transactions-acid.html">Chapter 10</a> as the log sees it: two row updates, the two index entries they required, and a commit, in 304 bytes.</p>
+  <p>Every page records, in its header, the LSN of the last log record that changed it (<a href="11-pages-heap-files.html">Chapter 11</a>). That one field does two jobs:</p>
+  <ul>
+    <li><b>It enforces the first rule.</b> Before writing a page out, the buffer manager checks that the log has been flushed at least as far as the page's LSN.</li>
+    <li><b>It guides recovery.</b> Comparing a record's LSN with the page's LSN says whether the page already contains that change.</li>
+  </ul>
 
   <h2>Checkpoints</h2>
-  <p>If nothing else were done, recovery would have to replay the log from the day the database was created. A <b>checkpoint</b> bounds it. The checkpointer notes the current position in the log, which is called the <b>redo point</b>. It writes every page that was dirty at that moment to its file, spreading the work over several minutes. Then it writes a checkpoint record saying "everything before the redo point is in the data files".</p>
+  <p>If nothing else were done, recovery would have to replay the log from the day the database was created. A <b>checkpoint</b> sets a limit on how far back it has to go. The checkpointer works in three steps:</p>
+  <ol>
+    <li>It notes the current position in the log, which is called the <b>redo point</b>.</li>
+    <li>It writes every page that was dirty at that moment to its file, spreading the work over several minutes.</li>
+    <li>It writes a checkpoint record saying "everything before the redo point is in the data files".</li>
+  </ol>
 <pre class="code"><span class="k">SHOW</span> checkpoint_timeout;     <span class="c">-- 5min    a checkpoint at least this often</span>
 <span class="k">SHOW</span> max_wal_size;           <span class="c">-- 1GB     and sooner, if this much log has been written since the last</span>
 
 <span class="k">SELECT</span> checkpoint_lsn, redo_lsn, checkpoint_time <span class="k">FROM</span> <span class="f">pg_control_checkpoint</span>();
 <span class="c">--  0/3A12F7B8 | 0/39E0C4A0 | 2026-10-07 09:10:44+00</span></pre>
-  <p>After a crash, recovery starts at the redo point of the last completed checkpoint, and log older than that can be recycled. The interval is a trade between two costs: frequent checkpoints mean short recovery and more page writes, and rare ones mean a long recovery and a large log.</p>
+  <p>After a crash, recovery starts at the redo point of the last completed checkpoint, and log older than that can be recycled. The interval between checkpoints is a trade between two costs:</p>
+  <ul>
+    <li><b>Frequent checkpoints:</b> a short recovery, but more page writes.</li>
+    <li><b>Rare checkpoints:</b> a long recovery and a large log.</li>
+  </ul>
 
   <h2>Redo and undo</h2>
   <p>Recovery reads the log forward from the redo point. For each record, it finds the page the record refers to and compares LSNs.</p>
@@ -110,7 +133,7 @@ rmgr: Transaction len: 34 tx: 8841  lsn: <span class="m">0/3A4F2D20</span>  desc
     </ol>
     <figcaption><b>Redo.</b> Recovery repeats history exactly as far as the log goes. Because of the LSN test it can be interrupted and started again any number of times with the same result.</figcaption>
   </figure>
-  <p>Redo replays the changes of every transaction, including those that never committed, and something has to deal with those. Databases take two different approaches here.</p>
+  <p>Redo replays the changes of every transaction, including those that never committed, and something has to deal with those. Databases take two different approaches. The second, used by InnoDB, SQL Server and Oracle, follows a recovery design called ARIES.</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th></th><th>PostgreSQL</th><th>InnoDB, SQL Server, Oracle: the ARIES design</th></tr></thead>
@@ -154,12 +177,26 @@ rmgr: Transaction len: 34 tx: 8841  lsn: <span class="m">0/3A4F2D20</span>  desc
     <div class="panel-foot">Each page shows its value and the LSN of the last change it contains. Log records in italics are still in memory and would be lost in a crash. "Write one dirty page" is the background writer, which may write a page at any time, including a page changed by a transaction that hasn't committed.</div>
   </div>
 
-  <p>Things to notice. Update, commit, and crash without writing any page: the data files still hold the old values, and recovery rebuilds the committed ones from the log. That is the second rule at work. Update without committing, write that dirty page, and crash: the data file now contains a change nobody committed, the log records the change and has no commit for it, and after recovery no query can see it.</p>
-  <p>That is the first rule: the page could only be written once its log record was safe, so recovery knows whose change it was. Take a checkpoint, do more work and crash: recovery begins at the checkpoint's redo point and ignores everything before it. And where a page was written after the change a record describes, recovery compares LSNs and skips the record. The last statistic stays at zero however you arrange the crash.</p>
+  <p>Things to notice:</p>
+  <ul>
+    <li><b>Update, commit, and crash without writing any page.</b> The data files still hold the old values, and recovery rebuilds the committed ones from the log. That is the second rule at work.</li>
+    <li><b>Update without committing, write that dirty page, and crash.</b> The data file now contains a change nobody committed. The log records the change and has no commit for it, and after recovery no query can see it. That is the first rule: the page could only be written once its log record was safe, so recovery knows whose change it was.</li>
+    <li><b>Take a checkpoint, do more work, and crash.</b> Recovery begins at the checkpoint's redo point and ignores everything before it.</li>
+    <li><b>Write a page after its change.</b> Where a page was written after the change a record describes, recovery compares LSNs and skips the record.</li>
+  </ul>
+  <p>The last statistic stays at zero however you arrange the crash.</p>
 
   <h2>full_page_writes</h2>
-  <p>One failure escapes everything so far. A page is 8 kB and a disk writes in sectors of 4 kB or less. If power fails while a page is being written, the file can be left holding the first half of the new page and the second half of the old one. This is a <b>torn page</b>. A log record says "insert these 60 bytes at offset 4,120", and applying that to a page whose two halves disagree gives garbage. Redo needs a sound page to start from.</p>
-  <p>PostgreSQL's answer is <code>full_page_writes</code>, which is on by default. The first time a page is modified after each checkpoint, the log record carries a complete copy of the page, all 8 kB of it, in place of the small change. If that page is later torn, recovery restores the whole image from the log and then applies the records after it. A page only needs this once in each checkpoint cycle, because recovery never goes back beyond the last checkpoint.</p>
+  <p>One failure escapes everything so far: a page written only partly.</p>
+  <p>A page is 8 kB, and a disk writes in sectors of 4 kB or less. If power fails while a page is being written, the file can be left holding the first half of the new page and the second half of the old one. This is a <b>torn page</b>.</p>
+  <p>A log record says "insert these 60 bytes at offset 4,120", and applying that to a page whose two halves disagree gives garbage. Redo needs a sound page to start from.</p>
+  <p>PostgreSQL's answer is <code>full_page_writes</code>, which is on by default:</p>
+  <ul>
+    <li>The first time a page is modified after each checkpoint, the log record carries a complete copy of the page, all 8 kB of it, in place of the small change.</li>
+    <li>If that page is later torn, recovery restores the whole image from the log and then applies the records after it.</li>
+    <li>A page only needs this once in each checkpoint cycle, because recovery never goes back beyond the last checkpoint.</li>
+  </ul>
+  <p>The page images are not free, and they have several visible consequences:</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>Consequence</th><th>What you see</th></tr></thead>
@@ -175,7 +212,7 @@ rmgr: Transaction len: 34 tx: 8841  lsn: <span class="m">0/3A4F2D20</span>  desc
 
   <div class="callout usecase">
     <div class="ico">📜</div>
-    <div class="body"><div class="title">Amazon Aurora: "the log is the database"</div><p>When Amazon's engineers designed Aurora, a cloud database compatible with MySQL and PostgreSQL, they started from the observation this chapter has been making. If the log is the authoritative record and the data files are a cache of its effects, then the database engine need not write data pages at all. In a conventional replicated MySQL, they counted, a single change led to the same information being written several times. There was the log record, the page itself, the doublewrite copy that guards against torn pages, and the binary log for replicas. Then all of those were written again on the standby. In Aurora, which they described in a paper in 2017, the engine sends only log records over the network, to a storage service spread over three data centres. That service stores the log durably, with a write acknowledged once four of six copies have it, and applies the records to pages itself, in the background, on the storage nodes. The engine never writes a page, so there are no checkpoints in the usual sense, no full-page images and no doublewrite, and a page can't be torn in transit because pages are never sent. Recovery after a crash doesn't replay the log before opening: the storage layer brings a page up to date from its log records at the moment someone asks for that page. The paper reported the engine doing several times fewer I/O operations for each transaction than MySQL on the same hardware. The design uses the recovery mechanism of this chapter as its normal mode of operation, with redo running continuously on the storage nodes.</p></div>
+    <div class="body"><div class="title">Amazon Aurora: "the log is the database"</div><p>When Amazon's engineers designed Aurora, a cloud database compatible with MySQL and PostgreSQL, they started from the observation this chapter has been making. If the log is the authoritative record and the data files are a cache of its effects, then the database engine need not write data pages at all.</p><p>In a conventional replicated MySQL, they counted, a single change led to the same information being written several times: the log record, the page itself, the doublewrite copy that guards against torn pages, and the binary log for replicas. Then all of those were written again on the standby.</p><p>In Aurora, which they described in a paper in 2017, the engine sends only log records over the network, to a storage service spread over three data centres. That service stores the log durably, with a write acknowledged once four of six copies have it. It applies the records to pages itself, in the background, on the storage nodes.</p><p>The engine never writes a page, so there are no checkpoints in the usual sense, no full-page images and no doublewrite. A page can't be torn in transit, because pages are never sent. Recovery after a crash doesn't replay the log before opening: the storage layer brings a page up to date from its log records at the moment someone asks for that page.</p><p>The paper reported the engine doing several times fewer I/O operations for each transaction than MySQL on the same hardware. The design uses the recovery mechanism of this chapter as its normal mode of operation, with redo running continuously on the storage nodes.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -190,9 +227,9 @@ rmgr: Transaction len: 34 tx: 8841  lsn: <span class="m">0/3A4F2D20</span>  desc
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> What is write-ahead logging, and how does it let a database survive a crash?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Every change is first described in a record appended to a sequential log, and two rules are enforced. A data page can't be written to disk until the log records for its changes have been flushed, and a commit doesn't return until the log up to its commit record has been flushed. Data pages themselves are modified in memory and written lazily. So at a crash the data files may be missing committed changes and may contain uncommitted ones, but the log has everything. On restart, the database finds the last checkpoint, a point at which all earlier changes were known to be in the data files, and replays the log forward from there. Each page carries the LSN of the last record applied to it, so recovery applies a record only if the page is older than the record, which makes replay idempotent. Transactions without a commit record are treated as aborted: in PostgreSQL their row versions are simply invisible, and in ARIES-style engines an undo phase reverses them. The gain is that commit costs one sequential log flush instead of many random page writes, and the same log feeds replication and point-in-time recovery.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Every change is first described in a record appended to a sequential log, and two rules are enforced. A data page can't be written to disk until the log records for its changes have been flushed. A commit doesn't return until the log up to its commit record has been flushed.</p><p>Data pages themselves are modified in memory and written lazily. So at a crash the data files may be missing committed changes and may contain uncommitted ones, but the log has everything.</p><p>On restart, the database finds the last checkpoint, a point at which all earlier changes were known to be in the data files, and replays the log forward from there. Each page carries the LSN of the last record applied to it, so recovery applies a record only if the page is older than the record. That makes replay idempotent: running it twice gives the same result. Transactions without a commit record are treated as aborted: in PostgreSQL their row versions are simply invisible, and in ARIES-style engines an undo phase reverses them.</p><p>The gain is that commit costs one sequential log flush instead of many random page writes, and the same log feeds replication and point-in-time recovery.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> What is a torn page, and how do databases protect against it?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>A database page is typically 8 or 16 kB, but the storage device guarantees atomic writes only for a sector, 512 bytes or 4 kB. If power fails in the middle of writing a page, the on-disk page can contain part of the new version and part of the old: a torn page. Ordinary redo can't repair that, because log records are small deltas, "change these bytes at this offset", which assume a consistent starting page. PostgreSQL's protection is full-page writes: the first time a page is modified after a checkpoint, the entire page image is written to the WAL instead of a delta. If the page is later torn, recovery overwrites it with that image and then applies subsequent records; since recovery starts from the last checkpoint, one image per page per checkpoint cycle is enough. The cost is WAL volume, especially just after a checkpoint and for workloads that touch many different pages, which is why checkpoint spacing and wal_compression matter. InnoDB uses a doublewrite buffer instead: pages are first written sequentially to a dedicated area and fsynced, then written to their real locations, so a torn page can be restored from the doublewrite copy. Page checksums detect a torn or corrupted page in either system. On storage that guarantees atomic page writes, such as some copy-on-write file systems, the protection can be turned off, but only with certainty about that guarantee.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>A database page is typically 8 or 16 kB, but the storage device guarantees atomic writes only for a sector, 512 bytes or 4 kB. If power fails in the middle of writing a page, the on-disk page can contain part of the new version and part of the old: a torn page. Ordinary redo can't repair that, because log records are small deltas, "change these bytes at this offset", which assume a consistent starting page.</p><p>PostgreSQL's protection is full-page writes. The first time a page is modified after a checkpoint, the entire page image is written to the WAL instead of a delta. If the page is later torn, recovery overwrites it with that image and then applies subsequent records. Since recovery starts from the last checkpoint, one image per page per checkpoint cycle is enough. The cost is WAL volume, especially just after a checkpoint and for workloads that touch many different pages, which is why checkpoint spacing and wal_compression matter.</p><p>InnoDB uses a doublewrite buffer instead. Pages are first written sequentially to a dedicated area and fsynced, then written to their real locations, so a torn page can be restored from the doublewrite copy.</p><p>Page checksums detect a torn or corrupted page in either system. On storage that guarantees atomic page writes, such as some copy-on-write file systems, the protection can be turned off, but only with certainty about that guarantee.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->
