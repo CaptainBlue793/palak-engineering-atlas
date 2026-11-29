@@ -30,8 +30,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 17</span><span class="pill">Intermediate</span><span class="pill">⏱ 50 min</span></div>
     <h1>Efficient Attention: <span class="grad">FlashAttention &amp; Friends</span></h1>
-    <p class="lead">Chapter 4 measured the problem: attention written out step by step stores a T × T table of scores, so its memory grows with the square of the length. This chapter opens up the fixes. FlashAttention computes the same answer in tiles without ever storing the table. Multi-query and grouped-query attention shrink what each decode step has to read. Sliding windows skip most of the table altogether.</p>
-    <p class="lead">FlashAttention's algorithm, written in plain PyTorch, matched the reference to within 0.000001. PyTorch's tiled kernel ran 4,096-token attention 20 times faster than the plain one in a hundredth of the memory, and the plain one could not fit 8,192 tokens at all. At decode time against a 32,768-token cache, sharing key-value heads cut a step from 0.68 to 0.06 milliseconds. And a 512-token sliding window made 16,384-token attention 11 times cheaper.</p>
+    <p class="lead">Attention written out step by step stores a T × T table of scores, so its memory grows with the square of the sequence length. Chapter 4 measured that problem; this chapter opens up the fixes.</p>
+    <p class="lead">FlashAttention computes the same answer in tiles without ever storing the table. Multi-query and grouped-query attention shrink what each decode step has to read. Sliding windows skip most of the table altogether. You will build the first and measure all three.</p>
     <ul class="objectives">
       <li><span>Explain why naive attention is limited by memory traffic, not arithmetic</span></li>
       <li><span>Implement FlashAttention's tiling and online softmax</span></li>
@@ -48,15 +48,39 @@
         <li><b>Attention and the T × T table:</b> <a href="04-self-attention.html">Chapter 4: Self-Attention from Scratch</a>.</li>
         <li><b>Memory-bound vs compute-bound:</b> <a href="p6-matrix-multiplies-and-flops.html">P6: Matrix Multiplies &amp; Counting FLOPs</a>.</li>
         <li><b>The KV cache and GQA:</b> <a href="16-the-kv-cache.html">Chapter 16</a> and <a href="15-inside-a-modern-open-model.html">Chapter 15</a>.</li>
+  <div class="callout house"><div class="ico">🧪</div><div class="body"><div class="title">The experiment behind this chapter</div>
+<p>Each fix was written or called in PyTorch and timed on one GPU:</p>
+<ul>
+<li><b>Hardware:</b> an RTX 5070 Ti running PyTorch 2.11 on Windows, in bf16.</li>
+<li><b>Tiling:</b> FlashAttention's loop written in plain PyTorch, checked against PyTorch's own attention.</li>
+<li><b>Kernels:</b> PyTorch's tiled and naive attention kernels at 1,024 to 16,384 tokens, for time and memory.</li>
+<li><b>Decode:</b> one new token against caches of 2,048 to 32,768 tokens, with 32, 8 or 1 key-value heads.</li>
+<li><b>Sliding windows:</b> full causal attention against 2,048- and 512-token windows.</li>
+</ul>
+<p class="mb0">Headline results: the from-scratch loop matched the reference to within 0.000001. The tiled kernel ran 4,096-token attention 20 times faster than the plain one in a hundredth of the memory, and the plain one could not fit 8,192 tokens at all. Against a 32,768-token cache, sharing key-value heads cut a decode step from 0.68 to 0.06 milliseconds. A 512-token sliding window made 16,384-token attention 11 times cheaper.</p>
+</div></div>
       </ul>
     </div>
   </div>
 
   <h2>Why naive attention is memory-bound</h2>
-  <p>Naive attention does three things in turn: multiply queries by keys into a T × T table of scores, softmax every row, multiply by the values. Each step writes its whole result to GPU memory and the next reads it back. For 16 heads at 4,096 tokens that table is 268 million numbers, over a gigabyte in fp32, written and read several times, while the arithmetic per number is tiny. GPUs compute far faster than they move memory (P6), so this version spends its time waiting on memory, and its memory grows with T². Measured below, it needed 4.1 GB for one layer at 4,096 tokens and could not fit 8,192 at all.</p>
+  <p>Naive attention is slow at long lengths not because it does too much arithmetic, but because it moves too much data in and out of GPU memory. It runs three steps in turn:</p>
+  <ol>
+    <li>Multiply queries by keys into a T × T table of scores.</li>
+    <li>Softmax every row of the table.</li>
+    <li>Multiply the result by the values.</li>
+  </ol>
+  <p>Each step writes its whole result to GPU memory, and the next step reads it back. For 16 heads at 4,096 tokens that table is 268 million numbers, over a gigabyte in fp32, written and read several times. The arithmetic done per number is tiny.</p>
+  <p>GPUs compute far faster than they move memory (P6), so this version spends its time waiting on memory. A workload like this is called <b>memory-bound</b>. Its memory also grows with T². Measured below, it needed 4.1 GB for one layer at 4,096 tokens and could not fit 8,192 at all.</p>
 
   <h2>FlashAttention's tiling</h2>
-  <p>FlashAttention (Tri Dao and colleagues, 2022) never builds the table. It takes a block of queries, streams blocks of keys and values past it in fast on-chip memory, and keeps three running quantities per query: the largest score seen so far, the softmax denominator so far, and the weighted sum of values so far. When a new block brings a larger maximum, the old sums are rescaled by e<sup>old max − new max</sup>, so the final result is exactly the softmax over all keys. This running rescale is the <b>online softmax</b>. Only the output, T × d per head, is ever written.</p>
+  <p>FlashAttention (Tri Dao and colleagues, 2022) gives exactly the same output as naive attention but never builds the full table. Instead it works through the table one tile at a time:</p>
+  <ul>
+    <li>It takes a block of queries.</li>
+    <li>It streams blocks of keys and values past that block, in the GPU's small, fast on-chip memory.</li>
+    <li>For each query it keeps three running quantities: the largest score seen so far, the softmax denominator so far, and the weighted sum of values so far.</li>
+  </ul>
+  <p>When a new block brings a larger maximum, the old sums are rescaled by e<sup>old max − new max</sup>. That keeps them consistent, so the final result is exactly the softmax over all keys. This running rescale is the <b>online softmax</b>. Only the output, T × d per head, is ever written to GPU memory.</p>
 <pre class="code"><span class="k">def</span> <span class="f">flash_attention_reference</span>(q, k, v, block=<span class="m">128</span>):              <span class="c"># causal; plain PyTorch, for clarity not speed</span>
     out = torch.<span class="f">empty_like</span>(q)
     <span class="k">for</span> qs <span class="k">in</span> <span class="f">range</span>(<span class="m">0</span>, T, block):
@@ -75,10 +99,19 @@
             m = m_new
         out[:, :, qs:qs + block] = acc / l[..., <span class="k">None</span>]
     <span class="k">return</span> out</pre>
-  <p>On 4 heads of 1,024 tokens this matched <code>F.scaled_dot_product_attention</code> to within <b>1.1 × 10⁻⁶</b>. Written in Python it is slow; the speed comes from running exactly this loop inside one GPU kernel, where the tiles stay in on-chip memory. The arithmetic is unchanged, still quadratic; what disappears is the memory traffic and the T² storage.</p>
+  <p>On 4 heads of 1,024 tokens, this loop matched <code>F.scaled_dot_product_attention</code> to within <b>1.1 × 10⁻⁶</b>. Written in Python it is slow. The speed comes from running exactly this loop inside one GPU kernel, where the tiles stay in on-chip memory.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Tiling does not reduce the arithmetic</div><p class="mb0">The number of operations is unchanged and still quadratic in T. What disappears is the memory traffic and the T² storage.</p></div></div>
 
   <h2>Measured speed and memory</h2>
-  <p>PyTorch's <code>scaled_dot_product_attention</code> chooses among several kernels. The <b>flash</b> kernel is FlashAttention-2; the <b>memory-efficient</b> kernel, from Meta's xFormers, uses the same tiling idea; the <b>math</b> kernel is the naive version. On this machine the flash kernel was not available at all: PyTorch's Windows build reported "No available kernel", so everything ran on the memory-efficient one. Causal attention, 16 heads of 64, bf16, forward pass, with PyTorch capped at 15 GiB so that oversized runs fail rather than spill (Chapter 13):</p>
+  <p>PyTorch's <code>scaled_dot_product_attention</code> picks one of several <b>kernels</b> (the compiled GPU routines that do the work) for each call:</p>
+  <ul>
+    <li><b>Flash:</b> FlashAttention-2.</li>
+    <li><b>Memory-efficient:</b> from Meta's xFormers, using the same tiling idea.</li>
+    <li><b>Math:</b> the naive version, step by step.</li>
+  </ul>
+  <p>On this machine the flash kernel was not available at all. PyTorch's Windows build reported "No available kernel", so everything ran on the memory-efficient one.</p>
+  <p>The test was causal attention with 16 heads of 64 dimensions, in bf16, forward pass only. PyTorch was capped at 15 GiB so that oversized runs fail rather than spill into system memory (Chapter 13):</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Tokens</th><th>Memory-efficient (tiled)</th><th>Math (naive)</th></tr></thead>
     <tbody>
@@ -89,7 +122,10 @@
       <tr><td>16,384</td><td>12.5 ms · 162 MB</td><td>—</td></tr>
     </tbody>
   </table>
-  <p>At 4,096 tokens the tiled kernel was 20 times faster and used a hundredth of the memory; its memory grew in proportion to T, the naive one's with T². At 16,384 tokens it reached about 44 trillion operations per second, under half this GPU's measured matrix-multiply peak. Notably, PyTorch's newer <code>flex_attention</code>, which compiles a tiled kernel through Triton, ran the same causal attention at 16,384 tokens in <b>6.5 ms</b>, about 85 trillion operations per second, nearly twice as fast as the built-in kernel here. Which kernel runs, and whether a fast one exists for your platform and your mask, can matter more than the algorithm.</p>
+  </div>
+  <p>At 4,096 tokens the tiled kernel was 20 times faster and used a hundredth of the memory. Its memory grew in proportion to T; the naive kernel's grew with T². At 16,384 tokens the tiled kernel reached about 44 trillion operations per second, under half this GPU's measured matrix-multiply peak.</p>
+  <p>PyTorch's newer <code>flex_attention</code> compiles its own tiled kernel through Triton (a language for writing GPU kernels). It ran the same causal attention at 16,384 tokens in <b>6.5 ms</b>, about 85 trillion operations per second. That is nearly twice as fast as the built-in kernel here.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: check which kernel runs</div><p class="mb0">Which kernel runs, and whether a fast one exists for your platform and your mask, can matter more than the algorithm. Time the attention call on your own hardware before trusting a benchmark.</p></div></div>
   <figure class="flow">
     <ol>
       <li data-k="start"><b>Naive</b> write T × T scores, read, write probabilities, read: memory ∝ T²</li>
@@ -101,7 +137,14 @@
   </figure>
 
   <h2>Multi-query and grouped-query attention</h2>
-  <p>At decode time attention is a single query per head against the whole cache, and the cost is reading that cache. With every query head owning its key-value head (multi-head), the cache read per step is largest. <b>Grouped-query</b> attention shares each key-value head among a group of query heads; <b>multi-query</b> attention shares one among all. A fast kernel reads each shared head once and applies it to its whole group. For one new token, 32 query heads of 128, against caches of different lengths:</p>
+  <p>At decode time, attention is a single query per head against the whole cache, so the cost is reading that cache. The fewer key-value heads there are, the less there is to read:</p>
+  <ul>
+    <li><b>Multi-head:</b> every query head owns its own key-value head, so the cache read per step is largest.</li>
+    <li><b>Grouped-query:</b> each key-value head is shared by a group of query heads.</li>
+    <li><b>Multi-query:</b> one key-value head is shared by all query heads.</li>
+  </ul>
+  <p>A fast kernel reads each shared head once and applies it to its whole group. The test below decoded one new token with 32 query heads of 128 dimensions, against caches of different lengths:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Cache length</th><th>Multi-head (32 KV heads)</th><th>Grouped-query (8)</th><th>Multi-query (1)</th></tr></thead>
     <tbody>
@@ -110,14 +153,29 @@
       <tr><td>32,768</td><td><b>0.682 ms</b> · 512 MB/layer</td><td><b>0.311 ms</b> · 128 MB</td><td><b>0.057 ms</b> · 16 MB</td></tr>
     </tbody>
   </table>
-  <p>At short caches all three take about the same time: launching the kernels dominates. At 32,768 tokens, multi-head attention was reading its cache at 787 GB/s, essentially the card's whole memory bandwidth, and grouped-query was 2.2 times faster with a quarter of the memory. Multi-query was 12 times faster, but it gives up the most quality, which is why grouped-query, Chapter 15's middle ground, won.</p>
-  <p>One trap is worth knowing. Asking PyTorch to do the grouping itself, with <code>scaled_dot_product_attention(..., enable_gqa=True)</code>, made grouped-query decode <i>slower</i> than multi-head on this build (0.56 against 0.13 ms at 2,048 tokens), because no fast kernel supported that combination and it fell back to a slow path. Chapter 18 hit the same fallback in a full model, which tried to allocate 224 GiB. Time the operation you actually run.</p>
+  </div>
+  <p>Reading the results:</p>
+  <ul>
+    <li><b>Short caches:</b> all three take about the same time, because launching the kernels dominates.</li>
+    <li><b>Multi-head at 32,768 tokens:</b> it was reading its cache at 787 GB/s, essentially the card's whole memory bandwidth.</li>
+    <li><b>Grouped-query:</b> 2.2 times faster than multi-head, with a quarter of the memory.</li>
+    <li><b>Multi-query:</b> 12 times faster, but it gives up the most quality.</li>
+  </ul>
+  <p>That loss of quality is why grouped-query, Chapter 15's middle ground, won.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The trap: letting PyTorch do the grouping</div><p>Asking PyTorch to do the grouping itself, with <code>scaled_dot_product_attention(..., enable_gqa=True)</code>, made grouped-query decode <i>slower</i> than multi-head on this build: 0.56 against 0.13 ms at 2,048 tokens. No fast kernel supported that combination, so it fell back to a slow path.</p><p class="mb0">Chapter 18 hit the same fallback in a full model, which tried to allocate 224 GiB. Time the operation you actually run.</p></div></div>
 
   <h2>Sliding-window attention</h2>
-  <p>If each token attends only to the previous W tokens, attention's work becomes T × W instead of T² / 2. Information can still travel further than W, one window per layer, so a model with many layers and a window of a few thousand tokens reaches far back. Mistral 7B used a 4,096-token window; Gemma 2 and 3 alternate windowed and full layers. With <code>flex_attention</code>, a window is a one-line mask that skips whole blocks:</p>
+  <p>In sliding-window attention, each token attends only to the previous W tokens. Attention's work then becomes T × W instead of T² / 2.</p>
+  <p>Information can still travel further than W, one window per layer. A model with many layers and a window of a few thousand tokens therefore reaches far back. Two real examples:</p>
+  <ul>
+    <li><b>Mistral 7B</b> used a 4,096-token window.</li>
+    <li><b>Gemma 2 and 3</b> alternate windowed and full layers.</li>
+  </ul>
+  <p>With <code>flex_attention</code>, a window is a one-line mask that lets the kernel skip whole blocks:</p>
 <pre class="code">window = <span class="k">lambda</span> b, h, q, k: (q &gt;= k) &amp; (q - k &lt; <span class="m">512</span>)            <span class="c"># causal, and at most 512 back</span>
 mask = <span class="f">create_block_mask</span>(window, B=<span class="k">None</span>, H=<span class="k">None</span>, Q_LEN=T, KV_LEN=T)
 out = torch.<span class="f">compile</span>(flex_attention)(q, k, v, block_mask=mask)</pre>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>16 heads × 64, bf16</th><th>Full causal</th><th>Window 2,048</th><th>Window 512</th></tr></thead>
     <tbody>
@@ -125,7 +183,9 @@ out = torch.<span class="f">compile</span>(flex_attention)(q, k, v, block_mask=m
       <tr><td>16,384 tokens</td><td>6.45 ms</td><td>1.59 ms</td><td><b>0.56 ms</b></td></tr>
     </tbody>
   </table>
-  <p>At 16,384 tokens a 512-token window was 11.5 times cheaper than full attention, and it gets relatively cheaper the longer the sequence. The output matched an explicit masked attention to bf16 precision (0.002). The trade-off is that no single layer sees the whole context, so tasks that need to connect two distant pieces directly can suffer, which is why models mix windowed and full layers.</p>
+  </div>
+  <p>At 16,384 tokens a 512-token window was 11.5 times cheaper than full attention, and the saving grows with the sequence length. The output matched an explicit masked attention to bf16 precision (0.002).</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The trade-off: no layer sees everything</div><p class="mb0">No single windowed layer sees the whole context. Tasks that need to connect two distant pieces directly can suffer, which is why models mix windowed and full layers.</p></div></div>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Attention kernels lab</span><span class="p-tag">Measured</span></div>
@@ -144,7 +204,7 @@ out = torch.<span class="f">compile</span>(flex_attention)(q, k, v, block_mask=m
 
   <div class="callout usecase">
     <div class="ico">⚡</div>
-    <div class="body"><div class="title">Use case: why context windows grew</div><p>Before 2022, most open models had contexts of 2,048 tokens or less, and attention's T² memory was a large part of why. FlashAttention made exact attention linear in memory and several times faster, and FlashAttention-2 (2023) and -3 (2024, for Hopper GPUs) pushed it close to the hardware's limits. Combined with grouped-query attention to shrink caches and RoPE scaling to stretch positions (Chapter 18), it is a large part of why open models went from 2k to 128k contexts in about two years. For anyone building on these models the practical lesson is in this chapter's measurements: check which attention kernel actually runs on your hardware and with your masks, because a fallback to the naive path can cost an order of magnitude, or all of your memory.</p></div>
+    <div class="body"><div class="title">Use case: why context windows grew</div><p>Before 2022, most open models had contexts of 2,048 tokens or less, and attention's T² memory was a large part of why. FlashAttention made exact attention linear in memory and several times faster. FlashAttention-2 (2023) and -3 (2024, for Hopper GPUs) pushed it close to the hardware's limits.</p><p>Combined with grouped-query attention to shrink caches and RoPE scaling to stretch positions (Chapter 18), it is a large part of why open models went from 2k to 128k contexts in about two years.</p><p>For anyone building on these models, the practical lesson is in this chapter's measurements. Check which attention kernel actually runs on your hardware and with your masks, because a fallback to the naive path can cost an order of magnitude, or all of your memory.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -159,9 +219,9 @@ out = torch.<span class="f">compile</span>(flex_attention)(q, k, v, block_mask=m
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> How does FlashAttention compute exact attention without the T × T matrix?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>It tiles the computation. For a block of queries, it streams blocks of keys and values through the GPU's on-chip memory, computing one tile of scores at a time. For each query it keeps a running maximum, a running softmax denominator and a running weighted sum of values; when a new tile has a larger maximum, it rescales the running sums by the exponential of the difference, so at the end dividing the sum by the denominator gives exactly the softmax-weighted values. Only the output is written to GPU memory. The FLOPs are the same, but memory becomes linear in sequence length and the memory traffic, which dominated, disappears. I wrote the loop in PyTorch and it matched the reference to 1e-6; the real kernel was 20 times faster than naive attention at 4k tokens with a hundredth of the memory.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>It tiles the computation. For a block of queries, it streams blocks of keys and values through the GPU's on-chip memory, computing one tile of scores at a time. For each query it keeps a running maximum, a running softmax denominator and a running weighted sum of values.</p><p>When a new tile has a larger maximum, it rescales the running sums by the exponential of the difference. At the end, dividing the sum by the denominator gives exactly the softmax-weighted values. Only the output is written to GPU memory.</p><p>The FLOPs are the same, but memory becomes linear in sequence length and the memory traffic, which dominated, disappears. I wrote the loop in PyTorch and it matched the reference to 1e-6; the real kernel was 20 times faster than naive attention at 4k tokens with a hundredth of the memory.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> At decode time, why do GQA and MQA speed things up, and why did the industry settle on GQA?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Decode is one query per head against the whole KV cache, so its cost is reading the cache; it is memory-bound. With fewer key-value heads, there is less cache to read and store, as long as the kernel reads each shared head once for its group of queries. Against a 32k-token cache, multi-head read at the card's full bandwidth and took 0.68 ms per layer; 8 shared KV heads took 0.31 ms and a quarter of the memory; a single shared head 0.06 ms. Multi-query loses noticeably more quality because all heads must agree on one set of keys and values, while grouped-query recovers nearly all of multi-head's quality at most of multi-query's savings, which is why Llama, Qwen and most current models use it.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Decode is one query per head against the whole KV cache, so its cost is reading the cache: it is memory-bound. With fewer key-value heads there is less cache to read and store, as long as the kernel reads each shared head once for its group of queries.</p><p>Against a 32k-token cache, multi-head read at the card's full bandwidth and took 0.68 ms per layer. Eight shared KV heads took 0.31 ms and a quarter of the memory; a single shared head took 0.06 ms.</p><p>Multi-query loses noticeably more quality, because all heads must agree on one set of keys and values. Grouped-query recovers nearly all of multi-head's quality at most of multi-query's savings, which is why Llama, Qwen and most current models use it.</p></div></details>
   </div></div>
 
   <div class="takeaways">

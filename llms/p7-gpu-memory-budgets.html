@@ -29,8 +29,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Prerequisite 7</span><span class="pill green">Prerequisites</span><span class="pill">⏱ 35 min</span></div>
     <h1>GPU Memory <span class="grad">Budgets</span></h1>
-    <p class="lead">On one GPU, memory decides what you can do long before speed does. A 7-billion-parameter model needs 14 GiB just to hold its weights in bf16; training even a half-billion-parameter one with a normal optimiser needs most of a 16 GB card before a single example goes through it. Knowing where the bytes go lets you decide, before anything runs, whether a model fits, what batch size will work, and which trick to reach for when it does not.</p>
-    <p class="lead">This chapter builds the budget piece by piece and checks each piece on a 16 GB RTX 5070 Ti: weights that load to within 1% of the arithmetic, AdamW's 8 bytes per parameter, activations that grow by about 1 MiB per token of batch, a KV cache of 36 KiB per generated token, and the out-of-memory error you get when the sum is too big.</p>
+<p class="lead">On one GPU, memory decides what you can do long before speed does. A 7-billion-parameter model needs 14 GiB just to hold its weights in bf16. Knowing where the bytes go lets you decide, before anything runs, whether a model fits, what batch size will work, and which trick to reach for when it does not.</p>
+<p class="lead">This chapter builds the memory budget piece by piece: weights, optimiser state, activations, the KV cache, and the out-of-memory error you get when the sum is too big. Each piece is checked against a real GPU.</p>
     <ul class="objectives">
       <li><span>Compute a model's weight memory from its parameter count and dtype</span></li>
       <li><span>Add up what training needs: weights, gradients, optimiser state and activations</span></li>
@@ -49,11 +49,30 @@
         <li><b>Memory in general:</b> OS <a href="../os/11-address-spaces.html">Chapter 11: Address Spaces &amp; Virtual Memory</a> (optional).</li>
       </ul>
     </div>
-  </div>
+</div>
 
-  <h2>Bytes per parameter</h2>
-  <p>A model's weights take parameters × bytes per parameter: 4 in fp32, 2 in bf16 or fp16, 1 in int8, half a byte at 4 bits. That arithmetic is exact enough to plan with. Loaded onto the GPU and measured with <code>torch.cuda.memory_allocated()</code>:</p>
-  <table class="t cmp">
+<div class="callout house"><div class="ico">🧪</div><div class="body"><div class="title">The experiment behind this chapter</div>
+<p>Every number on this page was measured, not just calculated:</p>
+<ul class="mb0">
+<li><b>Hardware:</b> one 16 GB RTX 5070 Ti (15.9 GiB usable).</li>
+<li><b>Models:</b> GPT-2 (124 M parameters) and Qwen2.5-0.5B (494 M), loaded in fp32 and bf16.</li>
+<li><b>Measurements:</b> <code>torch.cuda.memory_allocated()</code> after loading, after a training step and at the peak of a step, plus the KV cache after generating 1,024 tokens.</li>
+<li><b>What varies:</b> dtype, batch size, and whether <code>torch.autocast</code> is on.</li>
+</ul>
+<p class="mb0">Each measurement is compared with the arithmetic that predicts it.</p>
+</div></div>
+
+<h2>Bytes per parameter</h2>
+<p>A model's weights take <b>parameters × bytes per parameter</b>. The bytes depend on the dtype (the number format each weight is stored in):</p>
+<ul>
+<li><b>fp32:</b> 4 bytes.</li>
+<li><b>bf16 or fp16:</b> 2 bytes.</li>
+<li><b>int8:</b> 1 byte.</li>
+<li><b>4-bit:</b> half a byte.</li>
+</ul>
+<p>That arithmetic is exact enough to plan with. Here it is against what <code>torch.cuda.memory_allocated()</code> reported after loading each model onto the GPU:</p>
+<div class="table-wrap">
+<table class="t cmp">
     <thead><tr><th>Model</th><th>Parameters</th><th>dtype</th><th>Predicted</th><th>Allocated</th></tr></thead>
     <tbody>
       <tr><td>GPT-2</td><td>124.4 M</td><td>fp32</td><td>474.7 MiB</td><td>475.5 MiB</td></tr>
@@ -63,22 +82,48 @@
       <tr><td>Qwen2.5-1.5B</td><td>1,543.7 M</td><td>bf16</td><td>2.88 GiB</td><td>not loaded</td></tr>
       <tr><td>Qwen2.5-7B</td><td>7,615.6 M</td><td>bf16</td><td>14.2 GiB</td><td>not loaded</td></tr>
     </tbody>
-  </table>
-  <p>The few extra MiB are small buffers that are not parameters. By the same arithmetic, a 7B model in bf16 needs 14.2 GiB for weights alone, leaving under 2 GiB of this 15.9 GiB card for everything else; that is the main reason quantisation (Chapter 25) exists.</p>
+</table>
+</div>
+<p>The few extra MiB are small buffers that are not parameters. The predictions held to within 1%.</p>
+<div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">A 7B model barely fits, even for inference</div>
+<p class="mb0">By the same arithmetic, a 7B model in bf16 needs 14.2 GiB for its weights alone. That leaves under 2 GiB of this 15.9 GiB card for everything else. This is the main reason quantisation (Chapter 25) exists.</p>
+</div></div>
 
-  <h2>Weights, gradients and optimiser state</h2>
-  <p>Training needs much more than the weights. Backward fills a gradient for every parameter, and AdamW keeps two running averages per parameter (P2). With the common recipe used on this page, fp32 master weights and bf16 arithmetic through <code>torch.autocast</code>, each parameter costs:</p>
+<h2>Weights, gradients and optimiser state</h2>
+<p>Training needs much more memory than the weights. Two extra costs appear:</p>
+<ul>
+<li><b>Gradients:</b> the backward pass fills one gradient for every parameter.</li>
+<li><b>Optimiser state:</b> AdamW keeps two running averages per parameter (P2).</li>
+</ul>
+<p>This page uses the common recipe: fp32 master weights, with bf16 arithmetic through <code>torch.autocast</code>. With that recipe, each parameter costs:</p>
 <pre class="code"><span class="c"># per parameter, mixed-precision training with AdamW</span>
 weights   = <span class="m">4</span>    <span class="c"># fp32 master copy</span>
 grads     = <span class="m">4</span>    <span class="c"># fp32, from backward() until the optimiser step</span>
 adam_m    = <span class="m">4</span>    <span class="c"># fp32 running mean of gradients</span>
 adam_v    = <span class="m">4</span>    <span class="c"># fp32 running mean of squared gradients</span>
 total     = <span class="m">16</span>   <span class="c"># bytes per parameter, before a single activation</span></pre>
-  <p>Measured after a training step, with gradients freed (<code>zero_grad(set_to_none=True)</code>), GPT-2 held 12 bytes per parameter of weights and optimiser state, 1.4 GiB, and Qwen2.5-0.5B held 5.5 GiB. At 16 bytes per parameter, Qwen2.5-1.5B would need <b>23 GiB</b> and a 7B model <b>113 GiB</b> before any data goes in. On a 16 GB card, full fine-tuning stops at well under a billion parameters, which is the problem LoRA (Chapter 21) and QLoRA (Chapter 22) solve by training only a small number of extra parameters.</p>
+<p>Measured after a training step, with gradients freed by <code>zero_grad(set_to_none=True)</code>, both models held 12 bytes per parameter of weights and optimiser state:</p>
+<div class="table-wrap">
+<table class="t cmp">
+<thead><tr><th>Model</th><th>Bytes per parameter</th><th>Memory</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>GPT-2</td><td>12 (gradients freed)</td><td>1.4 GiB</td><td>measured</td></tr>
+<tr><td>Qwen2.5-0.5B</td><td>12 (gradients freed)</td><td>5.5 GiB</td><td>measured</td></tr>
+<tr><td>Qwen2.5-1.5B</td><td>16</td><td><span class="cx bad">23 GiB</span></td><td>arithmetic</td></tr>
+<tr><td>7B model</td><td>16</td><td><span class="cx bad">113 GiB</span></td><td>arithmetic</td></tr>
+</tbody>
+</table>
+</div>
+<p>The last two figures are before any data goes in. On a 16 GB card, full fine-tuning stops at well under a billion parameters.</p>
+<div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice</div>
+<p class="mb0">LoRA (Chapter 21) and QLoRA (Chapter 22) solve this by training only a small number of extra parameters, so gradients and optimiser state exist only for those.</p>
+</div></div>
 
-  <h2>Activations</h2>
-  <p>The fourth cost depends on the data. Autograd keeps the intermediate values of the forward pass for the backward pass (P2), and there are a lot of them: every layer's inputs, attention scores, MLP activations, for every token of every sequence. Measured on GPT-2 with 1,024-token sequences:</p>
-  <table class="t cmp">
+<h2>Activations</h2>
+<p>The fourth cost depends on the data. Autograd keeps the intermediate values of the forward pass so the backward pass can use them (P2).</p>
+<p>There are a lot of them: every layer's inputs, the attention scores and the MLP activations, for every token of every sequence. Measured on GPT-2 with 1,024-token sequences:</p>
+<div class="table-wrap">
+<table class="t cmp">
     <thead><tr><th>Batch (× 1,024 tokens)</th><th>Saved activations</th><th>Peak during the step</th><th>Share of 15.9 GiB</th></tr></thead>
     <tbody>
       <tr><td>1</td><td>1.2 GiB</td><td>3.1 GiB</td><td>20%</td></tr>
@@ -87,12 +132,28 @@ total     = <span class="m">16</span>   <span class="c"># bytes per parameter, b
       <tr><td>8</td><td>7.9 GiB</td><td>13.1 GiB</td><td>83%</td></tr>
       <tr><td>8, without autocast (all fp32)</td><td>9.6 GiB</td><td>15.6 GiB</td><td>98%</td></tr>
     </tbody>
-  </table>
-  <p>Saved activations grew by about <b>0.95 MiB per token</b>, and the peak by about <b>1.43 MiB per token</b>. The difference is temporary tensors in the loss: the output layer produces 50,257 logits per token, and the cross-entropy works on an fp32 copy of them (P3). For a batch of 8 × 1,024 tokens one fp32 copy of the logits is 1.5 GiB, and the backward pass needs another of the same size. A line fitted through the four autocast runs, 1,734 MiB plus 1.43 MiB per token, predicted the batch-2 and batch-4 peaks to within 0.5%. Qwen2.5-0.5B, with a 151,936-token vocabulary, cost about 4 MiB per token: 512-token sequences peaked at 9.4 GiB with a batch of 1 and 15.4 GiB with a batch of 4.</p>
-  <p>Activations are also the part you can trade. Halving the batch halves them, and gradient accumulation (Chapter 13) gets the same effective batch over several smaller steps. Activation checkpointing throws most of them away and recomputes them during backward, trading about a third more compute for much less memory.</p>
+</table>
+</div>
+<p>Two rates come out of this table:</p>
+<ul>
+<li><b>Saved activations</b> grew by about <b>0.95 MiB per token</b>.</li>
+<li><b>The peak</b> grew by about <b>1.43 MiB per token</b>.</li>
+</ul>
+<h3>Where the extra comes from: the logits</h3>
+<p>The gap between the two rates is temporary tensors in the loss. The output layer produces 50,257 logits (one score per vocabulary entry) per token, and the cross-entropy works on an fp32 copy of them (P3).</p>
+<p>For a batch of 8 × 1,024 tokens, one fp32 copy of the logits is 1.5 GiB, and the backward pass needs another of the same size.</p>
+<p>A line fitted through the four autocast runs, 1,734 MiB plus 1.43 MiB per token, predicted the batch-2 and batch-4 peaks to within 0.5%.</p>
+<p>A bigger vocabulary costs more. Qwen2.5-0.5B, with a 151,936-token vocabulary, cost about 4 MiB per token. Its 512-token sequences peaked at 9.4 GiB with a batch of 1 and 15.4 GiB with a batch of 4.</p>
+<h3>Activations are the part you can trade</h3>
+<ul>
+<li><b>Smaller batch:</b> halving the batch halves the activations.</li>
+<li><b>Gradient accumulation</b> (Chapter 13): gets the same effective batch over several smaller steps.</li>
+<li><b>Activation checkpointing:</b> throws most activations away and recomputes them during backward, trading about a third more compute for much less memory.</li>
+</ul>
 
-  <h2>The KV cache</h2>
-  <p>Inference has no gradients or optimiser state, but generation adds a memory cost of its own. To avoid recomputing earlier tokens, a model stores each layer's keys and values for every token it has seen (Chapter 16). Per token, that is 2 (keys and values) × layers × KV heads × head size × bytes:</p>
+<h2>The KV cache</h2>
+<p>Inference has no gradients or optimiser state, but generation adds a memory cost of its own. To avoid recomputing earlier tokens, a model stores each layer's keys and values for every token it has seen (Chapter 16).</p>
+<p>Per token, the cache costs 2 (keys and values) × layers × KV heads × head size × bytes:</p>
 <pre class="code"><span class="k">def</span> <span class="f">kv_bytes_per_token</span>(layers, kv_heads, head_dim, bytes_per=<span class="m">2</span>):
     <span class="k">return</span> <span class="m">2</span> * layers * kv_heads * head_dim * bytes_per
 
@@ -100,10 +161,31 @@ total     = <span class="m">16</span>   <span class="c"># bytes per parameter, b
 <span class="f">kv_bytes_per_token</span>(<span class="m">24</span>, <span class="m">2</span>, <span class="m">64</span>)      <span class="c"># Qwen2.5-0.5B: 12,288 bytes</span>
 <span class="f">kv_bytes_per_token</span>(<span class="m">28</span>, <span class="m">2</span>, <span class="m">128</span>)     <span class="c"># Qwen2.5-1.5B: 28,672 bytes</span>
 <span class="f">kv_bytes_per_token</span>(<span class="m">28</span>, <span class="m">4</span>, <span class="m">128</span>)     <span class="c"># Qwen2.5-7B: 57,344 bytes; 32,768 tokens of context is 1.75 GiB per sequence</span></pre>
-  <p>GPT-2 needs more cache per token than Qwen2.5-1.5B, a model twelve times its size, because GPT-2 keeps keys and values for all 12 of its attention heads while Qwen shares them between groups of heads (grouped-query attention, Chapter 15). For a server holding many conversations at once, the KV cache, not the weights, is usually what runs out first (Chapter 26).</p>
+<p>GPT-2 needs more cache per token than Qwen2.5-1.5B, a model twelve times its size. The reason is how many heads keep their own keys and values:</p>
+<ul>
+<li><b>GPT-2</b> keeps keys and values for all 12 of its attention heads.</li>
+<li><b>Qwen</b> shares them between groups of heads (grouped-query attention, Chapter 15).</li>
+</ul>
+<div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice</div>
+<p class="mb0">For a server holding many conversations at once, the KV cache, not the weights, is usually what runs out first (Chapter 26).</p>
+</div></div>
 
-  <h2>Reading the numbers</h2>
-  <p>Three numbers describe GPU memory, and they disagree on purpose. <code>torch.cuda.memory_allocated()</code> is the bytes held by live tensors. <code>torch.cuda.memory_reserved()</code> is what PyTorch's caching allocator has taken from the driver, including freed blocks it keeps for reuse. <code>nvidia-smi</code> shows what the driver has handed out, including the CUDA context itself. After loading GPT-2 in bf16 they read 243.5 MiB allocated, 256 MiB reserved, and 505 MiB more in <code>nvidia-smi</code> than before the process started, of which <b>251 MiB</b> was the CUDA context, measured before any tensor existed. Use <code>torch.cuda.max_memory_allocated()</code> to find a step's peak; <code>nvidia-smi</code> only shows a moment, and on Windows it cannot attribute memory to a single process.</p>
+<h2>Reading the numbers</h2>
+<p>Three numbers describe GPU memory, and they disagree on purpose:</p>
+<div class="table-wrap">
+<table class="t cmp">
+<thead><tr><th>Number</th><th>What it counts</th><th>GPT-2 in bf16</th></tr></thead>
+<tbody>
+<tr><td>allocated</td><td>Bytes held by live tensors (<code>torch.cuda.memory_allocated()</code>).</td><td>243.5 MiB</td></tr>
+<tr><td>reserved</td><td>What PyTorch's caching allocator has taken from the driver, including freed blocks it keeps for reuse (<code>torch.cuda.memory_reserved()</code>).</td><td>256 MiB</td></tr>
+<tr><td>nvidia-smi</td><td>What the driver has handed out, including the CUDA context itself.</td><td>505 MiB more than before the process started</td></tr>
+</tbody>
+</table>
+</div>
+<p>Of that 505 MiB, <b>251 MiB</b> was the CUDA context, measured before any tensor existed.</p>
+<div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: measure the peak, not a moment</div>
+<p class="mb0">Use <code>torch.cuda.max_memory_allocated()</code> to find a step's peak. <code>nvidia-smi</code> only shows one moment, and on Windows it cannot attribute memory to a single process.</p>
+</div></div>
   <figure class="flow">
     <ol>
       <li data-k="start"><b>CUDA context</b> 251 MiB, before any tensor</li>
@@ -115,8 +197,17 @@ total     = <span class="m">16</span>   <span class="c"># bytes per parameter, b
     <figcaption><b>A training step's memory, from the bottom up.</b> The first four are fixed for a given model; the last is what you tune with batch size, sequence length and checkpointing.</figcaption>
   </figure>
 
-  <h2>Out-of-memory errors</h2>
-  <p>When the sum does not fit, PyTorch raises <code>torch.OutOfMemoryError</code>. Training Qwen2.5-0.5B with 16 sequences of 1,024 tokens gave: <code>CUDA out of memory. Tried to allocate 896.00 MiB. GPU 0 has a total capacity of 15.89 GiB of which 0 bytes is free</code>. The "tried to allocate" figure is only the request that failed, not the whole shortfall, so do not plan from it. Work out the budget instead, then fix the part that is too big: activations with a smaller batch, gradient accumulation or checkpointing; optimiser state with an 8-bit optimiser or LoRA; weights with bf16 or quantisation.</p>
+<h2>Out-of-memory errors</h2>
+<p>When the sum does not fit, PyTorch raises <code>torch.OutOfMemoryError</code>. Training Qwen2.5-0.5B with 16 sequences of 1,024 tokens gave:</p>
+<p><code>CUDA out of memory. Tried to allocate 896.00 MiB. GPU 0 has a total capacity of 15.89 GiB of which 0 bytes is free</code></p>
+<p>The "tried to allocate" figure is only the request that failed, not the whole shortfall, so do not plan from it.</p>
+<div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: work out the budget, then shrink the part that is too big</div>
+<ul class="mb0">
+<li><b>Activations:</b> a smaller batch, gradient accumulation or activation checkpointing.</li>
+<li><b>Optimiser state:</b> an 8-bit optimiser or LoRA.</li>
+<li><b>Weights:</b> bf16 or quantisation.</li>
+</ul>
+</div></div>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Memory budget calculator</span><span class="p-tag">Measured</span></div>
@@ -141,7 +232,7 @@ total     = <span class="m">16</span>   <span class="c"># bytes per parameter, b
 
   <div class="callout usecase">
     <div class="ico">🧾</div>
-    <div class="body"><div class="title">Use case: ZeRO and the 16 bytes per parameter</div><p>Microsoft's 2019 ZeRO paper (the basis of DeepSpeed) started from exactly this budget: with mixed-precision Adam, it counted 16 bytes per parameter of weights, gradients and optimiser state, 120 GB for a 7.5-billion-parameter model, far more than one GPU held. Its answer was to stop every GPU keeping a full copy: ZeRO splits the optimiser state, then the gradients, then the weights themselves across the GPUs in a job, so each holds only its share. PyTorch's Fully Sharded Data Parallel (FSDP) is the same idea. On one 16 GB GPU there is nothing to split across, which is why this course reaches for LoRA and quantisation instead.</p></div>
+<div class="body"><div class="title">Use case: ZeRO and the 16 bytes per parameter</div><p>Microsoft's 2019 ZeRO paper (the basis of DeepSpeed) started from exactly this budget. With mixed-precision Adam, it counted 16 bytes per parameter of weights, gradients and optimiser state: 120 GB for a 7.5-billion-parameter model, far more than one GPU held.</p><p>Its answer was to stop every GPU keeping a full copy. ZeRO splits the optimiser state, then the gradients, then the weights themselves across the GPUs in a job, so each holds only its share. PyTorch's Fully Sharded Data Parallel (FSDP) is the same idea.</p><p>On one 16 GB GPU there is nothing to split across, which is why this course reaches for LoRA and quantisation instead.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -156,9 +247,9 @@ total     = <span class="m">16</span>   <span class="c"># bytes per parameter, b
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> Can you fully fine-tune a 7-billion-parameter model on one 24 GB GPU? Show the arithmetic.</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>No, not with a standard setup. Mixed-precision training with AdamW costs about 16 bytes per parameter before activations: 4 for fp32 master weights, 4 for gradients and 8 for Adam's two moments. For 7 billion parameters that is about 112 GB, nearly five times the card, and activations come on top. Even the bf16 weights alone are 14 GB. Options: train only small adapters with LoRA, so gradients and optimiser state exist only for a few million parameters; quantise the frozen base weights to 4 bits with QLoRA, which brings the weights to about 4 GB; use an 8-bit optimiser; or shard everything across several GPUs with ZeRO or FSDP. Activation memory is then controlled with a small micro-batch, gradient accumulation and activation checkpointing.</div></details>
+<details class="ans"><summary>How a strong answer sounds</summary><div><p>No, not with a standard setup. Mixed-precision training with AdamW costs about 16 bytes per parameter before activations: 4 for fp32 master weights, 4 for gradients and 8 for Adam's two moments. For 7 billion parameters that is about 112 GB, nearly five times the card, and activations come on top. Even the bf16 weights alone are 14 GB.</p><p>The options are: train only small adapters with LoRA, so gradients and optimiser state exist only for a few million parameters; quantise the frozen base weights to 4 bits with QLoRA, which brings the weights to about 4 GB; use an 8-bit optimiser; or shard everything across several GPUs with ZeRO or FSDP.</p><p>Activation memory is then controlled with a small micro-batch, gradient accumulation and activation checkpointing.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Your training run fits at batch size 4 but runs out of memory at 8. The weights are under 1 GB. Where is the memory going, and what do you do?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>If doubling the batch breaks it, the problem is the part that scales with batch × sequence length, not the weights or optimiser state. That is the saved activations, about 1 MiB per token for a GPT-2-sized model, plus the large temporary tensors around the loss: the output layer produces one logit per vocabulary entry per token, and the cross-entropy works on an fp32 copy of those, 1.5 GiB for 8 × 1,024 tokens with a 50,000-token vocabulary, and the backward pass needs another. I would confirm with <code>torch.cuda.max_memory_allocated()</code> and the memory snapshot tool, then keep the effective batch of 8 by running batch 4 twice with gradient accumulation, add activation checkpointing if I need longer sequences, and check that the loss is computed in a way that does not materialise extra copies of the logits, for example by computing it in chunks.</div></details>
+<details class="ans"><summary>How a strong answer sounds</summary><div><p>If doubling the batch breaks it, the problem is the part that scales with batch × sequence length, not the weights or optimiser state. That is the saved activations, about 1 MiB per token for a GPT-2-sized model, plus the large temporary tensors around the loss.</p><p>The output layer produces one logit per vocabulary entry per token, and the cross-entropy works on an fp32 copy of those: 1.5 GiB for 8 × 1,024 tokens with a 50,000-token vocabulary, and the backward pass needs another.</p><p>I would confirm with <code>torch.cuda.max_memory_allocated()</code> and the memory snapshot tool. Then I would keep the effective batch of 8 by running batch 4 twice with gradient accumulation, add activation checkpointing if I need longer sequences, and check that the loss does not materialise extra copies of the logits, for example by computing it in chunks.</p></div></details>
   </div></div>
 
   <div class="takeaways">

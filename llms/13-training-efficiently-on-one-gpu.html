@@ -30,8 +30,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 13</span><span class="pill">Intermediate</span><span class="pill">⏱ 50 min</span></div>
     <h1>Training Efficiently on <span class="grad">One GPU</span></h1>
-    <p class="lead">A training run's cost is its tokens divided by its tokens per second. Chapter 11 fixed the tokens; this chapter is about the other half. A handful of standard techniques change how fast the same model trains, and how big a batch fits, without changing what it learns.</p>
-    <p class="lead">Each was measured on GPT-2 small, 124 million parameters with a 1,024-token context, on this 16 GB GPU. Together, bf16 mixed precision, a fused optimiser and <code>torch.compile</code> took training from 25,000 to 70,000 tokens per second, from 21% to 58% of the GPU's measured peak. Gradient accumulation gave the same gradients as a four-times-larger batch to within 3 × 10⁻⁸ while using a quarter of the memory. And on Windows, running out of GPU memory did not fail at all: it made training 28 to 47 times slower.</p>
+    <p class="lead">A training run's cost is its tokens divided by its tokens per second. Chapter 11 fixed the tokens; this chapter is about the other half.</p>
+    <p class="lead">A handful of standard techniques change how fast the same model trains, and how big a batch fits, without changing what it learns. This chapter measures each one on a real model and a single 16 GB GPU.</p>
     <ul class="objectives">
       <li><span>Use bf16 mixed precision and know what it saves</span></li>
       <li><span>Speed up a training step with fused optimisers and torch.compile</span></li>
@@ -52,23 +52,66 @@
     </div>
   </div>
 
+  <div class="callout house"><div class="ico">🧪</div><div class="body"><div class="title">The experiment behind this chapter</div>
+<p>Every technique here was switched on one at a time and timed on the same setup:</p>
+<ul>
+<li><b>Model:</b> GPT-2 small, 124 million parameters with a 1,024-token context.</li>
+<li><b>Data:</b> real web text, in batches of 1,024-token sequences.</li>
+<li><b>Hardware:</b> one 16 GB GPU on Windows.</li>
+<li><b>Timing:</b> 12 timed training steps after a warm-up.</li>
+<li><b>What varies:</b> number precision, the optimiser kernel, compilation, memory-saving tricks and batch size.</li>
+</ul>
+<p class="mb0">Headline results: bf16 mixed precision, a fused optimiser and <code>torch.compile</code> together took training from 25,000 to 70,000 tokens per second, from 21% to 58% of the GPU's measured peak. Gradient accumulation gave the same gradients as a four-times-larger batch to within 3 × 10⁻⁸, using a quarter of the memory. And on Windows, running out of GPU memory did not fail at all: it made training 28 to 47 times slower.</p>
+</div></div>
+
   <h2>Measuring the right thing</h2>
-  <p>Every result below is GPT-2 small trained on real web text for 12 timed steps after a warm-up, with batches of 1,024-token sequences. Two numbers summarise a setup. <b>Tokens per second</b> is what sets the cost of a run. <b>Model FLOPs utilisation</b> (MFU) is the share of the GPU's peak arithmetic doing useful work: tokens per second times the FLOPs the model needs per token, about 6 × parameters plus attention, here 798 million per token (Chapter 11), divided by the peak. The peak used is the best bf16 matrix multiply measured on this GPU in P6, 96.6 trillion operations per second, so MFU here is relative to what this card has been seen to do, not to a datasheet.</p>
+  <p>Before speeding anything up, decide what "faster" means. Two numbers summarise a training setup:</p>
+  <ul>
+    <li><b>Tokens per second</b> sets the cost of a run, because a run's tokens are fixed in advance.</li>
+    <li><b>Model FLOPs utilisation</b> (MFU) is the share of the GPU's peak arithmetic doing useful work. It says how much room is left to improve.</li>
+  </ul>
+  <p>MFU is computed in three steps:</p>
+  <ol>
+    <li>Take the FLOPs the model needs per token: about 6 × parameters, plus attention. For GPT-2 small that is 798 million per token (Chapter 11).</li>
+    <li>Multiply by tokens per second to get the useful FLOPs per second.</li>
+    <li>Divide by the GPU's peak.</li>
+  </ol>
+  <p>The peak used here is the best bf16 matrix multiply measured on this GPU in P6: 96.6 trillion operations per second. So MFU in this chapter is relative to what this card has been seen to do, not to a datasheet.</p>
 
   <h2>bf16 mixed precision</h2>
-  <p>The baseline does everything in fp32: 25,018 tokens per second, 21% MFU (measured, like every MFU here, against the bf16 peak, which fp32 arithmetic cannot reach), 12.1 GB at a batch of 8 sequences. Two one-line changes speed it up without touching the model.</p>
+  <p><b>Mixed precision</b> means doing the heavy arithmetic in a smaller number format while keeping the values that must stay accurate in fp32. It is the single biggest speed-up in this chapter.</p>
+  <p>The baseline does everything in fp32. At a batch of 8 sequences it ran at:</p>
+  <ul>
+    <li>25,018 tokens per second;</li>
+    <li>21% MFU (measured, like every MFU here, against the bf16 peak, which fp32 arithmetic cannot reach);</li>
+    <li>12.1 GB of peak memory.</li>
+  </ul>
+  <p>Two one-line changes speed it up without touching the model:</p>
 <pre class="code">torch.backends.cuda.matmul.allow_tf32 = <span class="k">True</span>                 <span class="c"># TF32: fp32 matmuls on tensor cores, 10-bit mantissa</span>
 
 <span class="k">with</span> torch.<span class="f">autocast</span>(<span class="s">"cuda"</span>, dtype=torch.bfloat16):             <span class="c"># bf16 mixed precision</span>
     _, loss = <span class="f">model</span>(x, y)                                   <span class="c"># matmuls in bf16, sensitive ops (softmax, norms, loss) in fp32</span>
 loss.<span class="f">backward</span>()                                            <span class="c"># weights, gradients and optimiser stay fp32</span></pre>
-  <p><b>TF32</b> lets fp32 matrix multiplies use the tensor cores with a shorter mantissa: 34,076 tokens per second, 36% faster, same memory. <b>bf16 autocast</b> runs the matrix multiplies in bfloat16, which has fp32's range but only 8 bits of mantissa (P1), while keeping the master weights, gradients and optimiser state in fp32: <b>50,189</b> tokens per second, twice the baseline, and 9.6 GB because activations stored for the backward pass are half the size. The loss after 15 steps was identical to three decimals, 8.097 in all three. bf16 needs no loss scaling, unlike fp16, because its range matches fp32's; that is why it became the default for training.</p>
+  <ul>
+    <li><b>TF32</b> lets fp32 matrix multiplies use the tensor cores (the GPU's matrix-multiply units) with a shorter mantissa. Result: 34,076 tokens per second, 36% faster, with the same memory.</li>
+    <li><b>bf16 autocast</b> runs the matrix multiplies in bfloat16, which has fp32's range but only 8 bits of mantissa (P1). The master weights, gradients and optimiser state stay in fp32. Result: <b>50,189</b> tokens per second, twice the baseline, and 9.6 GB, because the activations stored for the backward pass are half the size.</li>
+  </ul>
+  <p>Neither change altered what the model learned: the loss after 15 steps was 8.097 in all three setups, identical to three decimals.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: train in bf16</div><p class="mb0">bf16 needs no loss scaling, unlike fp16, because its range matches fp32's: small gradients do not underflow to zero. That is why it became the default for training.</p></div></div>
 
   <h2>Fused optimisers and torch.compile</h2>
-  <p>Not all of a step is matrix multiplies. AdamW updates 124 million parameters with a dozen element-wise operations each, and a plain implementation launches a separate small GPU kernel for each operation on each tensor. <code>fused=True</code> does the whole update in one kernel: 53,274 tokens per second, another 6%. <code>torch.compile</code> goes further for the model itself: it traces the forward and backward pass and generates fused kernels, so chains like add-bias, GELU and dropout read and write memory once instead of three times.</p>
+  <p>Not all of a training step is matrix multiplies. The rest is many small element-wise operations, and each one launched separately costs a trip to memory. <b>Fusing</b> combines several of them into one GPU kernel (one program launched on the GPU).</p>
+  <p>Two tools do the fusing:</p>
+  <ul>
+    <li><b>A fused optimiser.</b> AdamW updates 124 million parameters with a dozen element-wise operations each, and a plain implementation launches a separate small kernel for each operation on each tensor. <code>fused=True</code> does the whole update in one kernel: 53,274 tokens per second, another 6%.</li>
+    <li><b><code>torch.compile</code></b> goes further for the model itself. It traces the forward and backward pass and generates fused kernels, so chains like add-bias, GELU and dropout read and write memory once instead of three times.</li>
+  </ul>
 <pre class="code">opt = torch.optim.<span class="f">AdamW</span>(model.<span class="f">parameters</span>(), lr=<span class="m">3e-4</span>, fused=<span class="k">True</span>)   <span class="c"># one kernel for the whole update</span>
 model = torch.<span class="f">compile</span>(model)                                       <span class="c"># first steps are slow while it compiles</span></pre>
-  <p>Compiled, the step ran at <b>70,136 tokens per second, 58% MFU</b>, and used less memory, 7.3 GB, because fused kernels keep fewer intermediate tensors. (On Windows this needs the community <code>triton-windows</code> package; on Linux it works out of the box.) The full ladder at a batch of 8:</p>
+  <p>Compiled, the step ran at <b>70,136 tokens per second, 58% MFU</b>. It also used less memory, 7.3 GB, because fused kernels keep fewer intermediate tensors. On Windows this needs the community <code>triton-windows</code> package; on Linux it works out of the box.</p>
+  <h3>The full ladder</h3>
+  <p>Each row adds one technique to the row above, at a batch of 8:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Setup (batch 8 × 1,024)</th><th>Tokens per second</th><th>MFU</th><th>Peak memory</th></tr></thead>
     <tbody>
@@ -79,18 +122,34 @@ model = torch.<span class="f">compile</span>(model)                             
       <tr><td>+ torch.compile</td><td><b>70,136</b></td><td><b>58%</b></td><td>7.3 GB</td></tr>
     </tbody>
   </table>
-  <p>2.8 times faster in total, with the same model, data and learning. Training this model on Chinchilla's 2.5 billion tokens would take 28 hours in fp32 and 10 hours with all three. Large training runs across thousands of GPUs report MFU of roughly 40–50%; the remaining gap to 100% is memory traffic, kernel launches and the non-matmul work that no technique fully removes.</p>
+  </div>
+  <p>That is 2.8 times faster in total, with the same model, data and learning. Training this model on Chinchilla's 2.5 billion tokens would take 28 hours in fp32 and 10 hours with all three techniques.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">100% MFU is not the target</div><p class="mb0">Large training runs across thousands of GPUs report MFU of roughly 40–50%. The remaining gap to 100% is memory traffic, kernel launches and the non-matmul work that no technique fully removes.</p></div></div>
 
   <h2>Where the memory goes</h2>
-  <p>Measured at a batch of 8 in bf16, P7's accounting holds: 0.48 GB of fp32 weights, 0.48 GB of gradients and 0.97 GB of AdamW's two moment estimates, together the fixed 16 bytes per parameter of mixed-precision training. The rest of the 8.7 GB peak is <b>activations</b>, 5.1 GB of tensors saved in the forward pass for the backward pass, and they grow with the batch. At this vocabulary size a large part of that is the output: the logits are batch × 1,024 × 50,257 numbers, about 0.8 GB in bf16 at a batch of 8, plus a 1.5 GB fp32 copy for the loss.</p>
-  <p>Two techniques shrink the activations. <b>Activation checkpointing</b> keeps only each block's input in the forward pass and recomputes the block's internals during the backward pass, trading about a third more compute in the blocks for most of their activation memory. A <b>chunked loss</b> attacks the logits: compute the output layer and the loss 2,048 positions at a time, recomputing each chunk in the backward pass, so the full batch × 1,024 × 50,257 table never exists at once.</p>
+  <p>Training memory has a fixed part, which depends only on the model, and a part that grows with the batch. Knowing which is which tells you what to shrink.</p>
+  <p>Measured at a batch of 8 in bf16, P7's accounting holds. The fixed part is the 16 bytes per parameter of mixed-precision training:</p>
+  <ul>
+    <li>0.48 GB of fp32 weights;</li>
+    <li>0.48 GB of gradients;</li>
+    <li>0.97 GB of AdamW's two moment estimates.</li>
+  </ul>
+  <p>The rest of the 8.7 GB peak is <b>activations</b>: 5.1 GB of tensors saved in the forward pass for the backward pass. They grow with the batch.</p>
+  <p>At this vocabulary size, a large part of the activations is the output. The logits are batch × 1,024 × 50,257 numbers: about 0.8 GB in bf16 at a batch of 8, plus a 1.5 GB fp32 copy for the loss.</p>
+  <h3>Two ways to shrink the activations</h3>
+  <ul>
+    <li><b>Activation checkpointing</b> keeps only each block's input in the forward pass and recomputes the block's internals during the backward pass. It trades about a third more compute in the blocks for most of their activation memory.</li>
+    <li><b>A chunked loss</b> attacks the logits. It computes the output layer and the loss 2,048 positions at a time, recomputing each chunk in the backward pass, so the full batch × 1,024 × 50,257 table never exists at once.</li>
+  </ul>
 <pre class="code"><span class="k">for</span> b <span class="k">in</span> model.h:
     h = <span class="f">checkpoint</span>(b, h, use_reentrant=<span class="k">False</span>)                 <span class="c"># keep the input, recompute the inside in backward</span>
 h = model.<span class="f">ln_f</span>(h).<span class="f">reshape</span>(-<span class="m">1</span>, <span class="m">768</span>); y = y.<span class="f">reshape</span>(-<span class="m">1</span>)
 piece = <span class="k">lambda</span> a, t: F.<span class="f">cross_entropy</span>((a @ model.wte.weight.T).<span class="f">float</span>(), t, reduction=<span class="s">"sum"</span>)
 loss = <span class="f">sum</span>(<span class="f">checkpoint</span>(piece, h[i:i + <span class="m">2048</span>], y[i:i + <span class="m">2048</span>], use_reentrant=<span class="k">False</span>)
            <span class="k">for</span> i <span class="k">in</span> <span class="f">range</span>(<span class="m">0</span>, h.shape[<span class="m">0</span>], <span class="m">2048</span>)) / h.shape[<span class="m">0</span>]   <span class="c"># logits for 2,048 positions at a time</span></pre>
-  <p>With PyTorch capped at 15 GiB, so that a run that does not fit fails (see below), in bf16 with fused AdamW:</p>
+  <h3>What fits</h3>
+  <p>Each setup ran in bf16 with fused AdamW, with PyTorch capped at 15 GiB so that a run that does not fit fails (see below). Each cell gives peak memory and tokens per second:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Setup</th><th>Batch 8</th><th>Batch 16</th><th>Batch 32</th><th>Batch 64</th></tr></thead>
     <tbody>
@@ -100,10 +159,23 @@ loss = <span class="f">sum</span>(<span class="f">checkpoint</span>(piece, h[i:i
       <tr><td>Both</td><td>—</td><td>—</td><td>4.2 GB · 41.9k</td><td><b>6.0 GB</b> · 41.7k</td></tr>
     </tbody>
   </table>
-  <p>The surprise is which one mattered more. Checkpointing every block let a batch of 16 fit, in 11.3 GB at 9% lower speed. The chunked loss alone did better, 8.2 GB at the same batch, because with a 50,257-token vocabulary the logits and their fp32 copy were the largest activations in the model, about 4.6 GB at a batch of 16. Together they fit a batch of 64, eight times the plain limit, in 6 GB, for about 21% fewer tokens per second. Libraries such as Liger Kernel fuse the output layer and the loss into one kernel for exactly this reason; for models with vocabularies of 128,000 to 256,000 tokens the logits matter even more.</p>
+  </div>
+  <p>The surprise is which one mattered more:</p>
+  <ul>
+    <li><b>Checkpointing every block</b> let a batch of 16 fit, in 11.3 GB at 9% lower speed.</li>
+    <li><b>The chunked loss alone</b> did better: 8.2 GB at the same batch. With a 50,257-token vocabulary, the logits and their fp32 copy were the largest activations in the model, about 4.6 GB at a batch of 16.</li>
+    <li><b>Together</b> they fit a batch of 64, eight times the plain limit, in 6 GB, for about 21% fewer tokens per second.</li>
+  </ul>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: look at the logits first</div><p class="mb0">Libraries such as Liger Kernel fuse the output layer and the loss into one kernel for exactly this reason. For models with vocabularies of 128,000 to 256,000 tokens, the logits matter even more.</p></div></div>
 
   <h2>Gradient accumulation</h2>
-  <p>When the batch you want does not fit, split it. Run several micro-batches forward and backward, letting the gradients add up, and step the optimiser once. With each micro-batch's loss divided by the number of micro-batches, the result is mathematically the same gradient as the big batch.</p>
+  <p>When the batch you want does not fit, split it into <b>micro-batches</b>:</p>
+  <ol>
+    <li>Run each micro-batch forward and backward, letting the gradients add up in <code>.grad</code>.</li>
+    <li>Divide each micro-batch's loss by the number of micro-batches before the backward pass.</li>
+    <li>Step the optimiser once, after the last micro-batch.</li>
+  </ol>
+  <p>Done this way, the result is mathematically the same gradient as the big batch.</p>
 <pre class="code">opt.<span class="f">zero_grad</span>()
 <span class="k">for</span> micro <span class="k">in</span> <span class="f">range</span>(<span class="m">4</span>):                         <span class="c"># 4 micro-batches of 8 = an effective batch of 32</span>
     x, y = <span class="f">batch</span>(<span class="m">8</span>)
@@ -111,12 +183,29 @@ loss = <span class="f">sum</span>(<span class="f">checkpoint</span>(piece, h[i:i
         _, loss = <span class="f">model</span>(x, y)
     (loss / <span class="m">4</span>).<span class="f">backward</span>()                      <span class="c"># gradients accumulate in .grad</span>
 opt.<span class="f">step</span>()</pre>
-  <p>Checked on a small model in fp32, the accumulated gradient matched the single big batch to within <b>3 × 10⁻⁸</b>. On GPT-2 small, 8 × 4 accumulated ran at 67,711 tokens per second in 7.8 GB, where a real batch of 32 needed far more memory than the card has. Accumulation costs a little speed, since each small batch uses the GPU less fully, and it is not quite free with batch normalisation, but transformers use layer norm, so for them it is exact.</p>
+  <p>Two checks confirm it:</p>
+  <ul>
+    <li><b>Exactness:</b> on a small model in fp32, the accumulated gradient matched the single big batch to within <b>3 × 10⁻⁸</b>.</li>
+    <li><b>Speed and memory:</b> on GPT-2 small, 4 accumulated micro-batches of 8 ran at 67,711 tokens per second in 7.8 GB, where a real batch of 32 needed far more memory than the card has.</li>
+  </ul>
+  <p>Accumulation costs a little speed, since each small batch uses the GPU less fully. It is not quite exact with batch normalisation, which computes statistics over each batch. Transformers use layer norm instead, so for them it is exact.</p>
 
   <h2>Running out of memory on Windows</h2>
-  <p>The first time these measurements were run, two setups needed more than the card's 16 GB: fp32 at a batch of 16 and compiled bf16 at a batch of 32. Neither failed. Both "succeeded" with peaks of 22.8 and 24.3 GB, at <b>590</b> and <b>2,451</b> tokens per second, 47 and 28 times slower than they should have been. On Windows, NVIDIA's driver by default lets the GPU borrow system RAM when its own memory is full ("sysmem fallback"), over a PCIe link many times slower than the card's own memory. The fix used for the memory measurements here is one line, which makes PyTorch raise an out-of-memory error instead:</p>
+  <p>A run that needs more GPU memory than the card has should stop with an out-of-memory error. On Windows, by default, it may not stop at all.</p>
+  <p>The first time these measurements were run, two setups needed more than the card's 16 GB. Neither failed; both "succeeded":</p>
+  <div class="table-wrap">
+  <table class="t cmp">
+    <thead><tr><th>Setup</th><th>Peak memory</th><th>Tokens per second</th><th>Slowdown</th></tr></thead>
+    <tbody>
+      <tr><td>fp32, batch 16</td><td>22.8 GB</td><td><span class="cx bad">590</span></td><td>47 times slower than it should have been</td></tr>
+      <tr><td>bf16 compiled, batch 32</td><td>24.3 GB</td><td><span class="cx bad">2,451</span></td><td>28 times slower than it should have been</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>The cause is a driver setting. On Windows, NVIDIA's driver by default lets the GPU borrow system RAM when its own memory is full ("sysmem fallback"). That RAM is reached over a PCIe link many times slower than the card's own memory.</p>
+  <p>The fix used for the memory measurements here is one line, which makes PyTorch raise an out-of-memory error instead:</p>
 <pre class="code">torch.cuda.<span class="f">set_per_process_memory_fraction</span>(<span class="m">15</span> * <span class="m">2</span>**<span class="m">30</span> / torch.cuda.<span class="f">get_device_properties</span>(<span class="m">0</span>).total_memory)</pre>
-  <p>If a training run on a Windows machine is mysteriously slow, check its peak memory against the card's size first.</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: check peak memory first</div><p class="mb0">If a training run on a Windows machine is mysteriously slow, compare its peak memory with the card's size before anything else. Capping PyTorch's memory, as above, turns a silent slowdown into a clean error.</p></div></div>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Efficiency lab</span><span class="p-tag">Measured</span></div>
@@ -136,7 +225,7 @@ opt.<span class="f">step</span>()</pre>
 
   <div class="callout usecase">
     <div class="ico">🏎️</div>
-    <div class="body"><div class="title">Use case: reproducing GPT-2 on a budget</div><p>In 2024, Andrej Karpathy's llm.c project reproduced GPT-2 small, trained from scratch on 10 billion tokens of FineWeb, in about 90 minutes on one node of eight H100 GPUs for around $20, a model that had cost OpenAI far more in 2019. Almost none of the saving came from new ideas about language models: it came from the techniques on this page, bf16, fused kernels, FlashAttention (Chapter 17), large batches and careful measurement of MFU, plus faster hardware. The same arithmetic applies here. At 70,000 tokens per second, those 10 billion tokens would take this single 16 GB card about 40 hours; at the fp32 baseline, 111.</p></div>
+    <div class="body"><div class="title">Use case: reproducing GPT-2 on a budget</div><p>In 2024, Andrej Karpathy's llm.c project reproduced GPT-2 small, trained from scratch on 10 billion tokens of FineWeb. It took about 90 minutes on one node of eight H100 GPUs and cost around $20, for a model that had cost OpenAI far more in 2019.</p><p>Almost none of the saving came from new ideas about language models. It came from the techniques on this page (bf16, fused kernels, FlashAttention from Chapter 17, large batches and careful measurement of MFU), plus faster hardware.</p><p>The same arithmetic applies here. At 70,000 tokens per second, those 10 billion tokens would take this single 16 GB card about 40 hours; at the fp32 baseline, 111 hours.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -151,9 +240,9 @@ opt.<span class="f">step</span>()</pre>
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> How would you make a single-GPU training run faster?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Measure tokens per second and MFU first. Then: bf16 autocast for the matrix multiplies, with fp32 master weights; a fused optimiser so the update is one kernel; torch.compile to fuse element-wise operations; FlashAttention through scaled_dot_product_attention; and a batch large enough to keep the GPU busy. On GPT-2 small on a 16 GB card that went from 25,000 tokens per second in fp32, 21% MFU, to 70,000, 58% MFU, with identical losses. If the batch I want does not fit, use gradient accumulation, which gives the same gradients, and activation checkpointing if activations are the limit, accepting extra recomputation.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Measure tokens per second and MFU first. Then apply: bf16 autocast for the matrix multiplies, with fp32 master weights; a fused optimiser so the update is one kernel; torch.compile to fuse element-wise operations; FlashAttention through scaled_dot_product_attention; and a batch large enough to keep the GPU busy.</p><p>On GPT-2 small on a 16 GB card, that went from 25,000 tokens per second in fp32 (21% MFU) to 70,000 (58% MFU), with identical losses.</p><p>If the batch I want does not fit, I use gradient accumulation, which gives the same gradients, and activation checkpointing if activations are the limit, accepting the extra recomputation.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> What uses the memory when training a transformer, and how do you reduce each part?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>With AdamW in mixed precision, about 16 bytes per parameter are fixed: fp32 weights, fp32 gradients and two fp32 moment estimates; for GPT-2 small that measured 0.48, 0.48 and 0.97 GB. Those shrink with 8-bit optimisers, sharding across GPUs (ZeRO, FSDP) or parameter-efficient fine-tuning. The rest is activations, which grow with batch size, sequence length and depth; 5.1 GB at a batch of 8 here. They shrink with activation checkpointing, which recomputes them during the backward pass, with smaller micro-batches plus gradient accumulation, and with FlashAttention, which never stores the attention matrix. With a large vocabulary, the logits are a big share: batch × sequence × 50,257, plus an fp32 copy for the loss, which a chunked or fused cross-entropy avoids.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>With AdamW in mixed precision, about 16 bytes per parameter are fixed: fp32 weights, fp32 gradients and two fp32 moment estimates. For GPT-2 small those measured 0.48, 0.48 and 0.97 GB. They shrink with 8-bit optimisers, sharding across GPUs (ZeRO, FSDP) or parameter-efficient fine-tuning.</p><p>The rest is activations, which grow with batch size, sequence length and depth: 5.1 GB at a batch of 8 here. They shrink with activation checkpointing, which recomputes them during the backward pass; with smaller micro-batches plus gradient accumulation; and with FlashAttention, which never stores the attention matrix.</p><p>With a large vocabulary, the logits are a big share: batch × sequence × 50,257, plus an fp32 copy for the loss. A chunked or fused cross-entropy avoids both.</p></div></details>
   </div></div>
 
   <div class="takeaways">
