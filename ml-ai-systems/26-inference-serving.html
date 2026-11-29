@@ -31,8 +31,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 26</span><span class="pill">Advanced</span><span class="pill">⏱ 50 min</span></div>
     <h1>Inference &amp; <span class="grad">Serving Systems</span></h1>
-    <p class="lead">Training is a project that ends; serving (answering real users' requests) goes on forever. Answering a request happens in two phases. <b>Prefill</b> reads the whole prompt in one go. <b>Decode</b> then writes the answer one token at a time, and each step is limited by how fast weights can be read from memory, not by raw compute.</p>
-    <p class="lead">A serving system is a scheduler wrapped around that decode loop. Its jobs: keep the batch full, keep the KV cache (the model's saved notes about the text so far) tightly packed, and hit the speed you promised. Get this wrong and the model is fine, but the product is unusable.</p>
+    <p class="lead">Training is a project that ends; serving (answering real users' requests) goes on forever. Each request has two phases. <b>Prefill</b> reads the whole prompt in one go. <b>Decode</b> then writes the answer one token at a time, limited by how fast weights can be read from memory, not by raw compute.</p>
+    <p class="lead">A serving system is a scheduler wrapped around that decode loop. It keeps the batch full, keeps the KV cache (the model's saved notes about the text so far) tightly packed, and hits the speed you promised. Get this wrong and the model is fine, but the product is unusable.</p>
     <ul class="objectives">
       <li>Separate prefill from decode, and measure the right latency numbers</li>
       <li>Explain continuous batching and why it beats static batching</li>
@@ -55,13 +55,22 @@
   </div>
 
   <h2>Measure the right things</h2>
-  <p>Why two phases behave so differently comes down to how often each weight is used once it has been read from memory.</p>
+  <p>Serving is judged by a few latency and throughput numbers, and which ones matter depends on the two phases. They behave very differently because of how often each weight is used once it has been read from memory.</p>
   <ul>
     <li><b>Prefill</b> processes all the prompt tokens together. With a 2,000-token prompt, each weight read from memory is used for 2,000 tokens' worth of maths. The GPU's arithmetic units are the limit: prefill is <b>compute-bound</b>.</li>
-    <li><b>Decode</b> makes one new token per request per step. For an 8B model in bf16, every step reads all 16 GB of weights to produce just one token. On a GPU that reads around 3 TB/s, that alone takes about 5 ms, so one request can't go much faster than ~200 tokens/s however much compute is idle. Decode is <b>memory-bound</b>.</li>
+    <li><b>Decode</b> makes one new token per request per step. For an 8B model in bf16, every step reads all 16 GB of weights to produce just one token. On a GPU that reads around 3 TB/s, that alone takes about 5 ms. So one request can't go much faster than ~200 tokens/s, however much compute is idle. Decode is <b>memory-bound</b>.</li>
   </ul>
-  <p>The key consequence: if 64 requests decode together, the weights are read <i>once</i> per step and used for all 64. The step takes only a little longer, but produces 64 tokens instead of one. That is why batching matters so much for serving.</p>
-  <p>A worked request: queue wait 100 ms, prefill 200 ms, then 400 output tokens at 30 ms each. TTFT = 300 ms. TPOT = 30 ms, about 33 tokens/s. The whole answer takes 0.3 + 400 × 0.03 = 12.3 seconds. Users feel the 300 ms most, because after that they're reading.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">Why batching matters so much for serving</div>
+    <p class="mb0">If 64 requests decode together, the weights are read <i>once</i> per step and used for all 64. The step takes only a little longer, but produces 64 tokens instead of one.</p></div></div>
+  <h3>A worked request</h3>
+  <p>Take one request with these timings:</p>
+  <ul>
+    <li>queue wait: 100 ms;</li>
+    <li>prefill: 200 ms;</li>
+    <li>then 400 output tokens at 30 ms each.</li>
+  </ul>
+  <p>Its time to first token (TTFT) is 300 ms. Its time per output token (TPOT) is 30 ms, about 33 tokens/s. The whole answer takes 0.3 + 400 × 0.03 = 12.3 seconds.</p>
+  <p>Users feel the 300 ms most, because after that they're reading. The four numbers to track are:</p>
   <div class="grid c4">
     <div class="card feature reveal"><div class="f-ico">⏱️</div><h4>TTFT</h4><p>Time to first token: how long until the first word appears. Mostly waiting in the queue plus prefill. This is what makes an app “feel” fast.</p></div>
     <div class="card feature reveal"><div class="f-ico" style="background:var(--accent-2-soft)">⌨️</div><h4>TPOT / ITL</h4><p>Time per output token (also called inter-token latency). It sets how fast text streams out. About 25 tokens/s is comfortably faster than people read.</p></div>
@@ -72,13 +81,28 @@
   <div class="callout warn">
     <div class="ico">⚖️</div>
     <div class="body"><div class="title">Throughput and latency pull in opposite directions</div>
-      <p>Bigger batches use the GPU more efficiently and raise total throughput. But each user waits longer for each token. Every serving decision picks a point between those two. Choose that point from a written latency target, an <b>SLO</b> (service level objective) such as “p95 TTFT &lt; 1s, p95 TPOT &lt; 50ms”, not from a default setting. (“p95” means 95% of requests are at least this fast.)</p></div>
+      <p>Bigger batches use the GPU more efficiently and raise total throughput. But each user waits longer for each token. Every serving decision picks a point between those two.</p>
+      <p class="mb0">Choose that point from a written latency target, not from a default setting. That target is an <b>SLO</b> (service level objective), such as “p95 TTFT &lt; 1s, p95 TPOT &lt; 50ms”. (“p95” means 95% of requests are at least this fast.)</p></div>
   </div>
 
   <h2>Batching: static, dynamic, continuous</h2>
-  <p>Requests arrive at different times, and their answers have different lengths. <b>Static batching</b> waits for N requests, then runs them together until all are done. That wastes a huge amount of capacity, because the whole batch keeps running until the <i>longest</i> answer finishes. It's like a bus that can't pick anyone up until every passenger has reached their stop.</p>
-  <p>A worked example. Four requests start together, with answers of 10, 20, 30 and 100 tokens. Static batching runs 100 steps with 4 slots: 400 slot-steps. Only 10 + 20 + 30 + 100 = 160 of them produce a token, so <b>60% of the batch's capacity is wasted</b>. And any new request that arrives meanwhile waits up to 100 steps just to start.</p>
-  <p><b>Dynamic batching</b> is the middle option: wait a short, fixed time (say 10 ms) or until the batch is full, then run whatever has arrived. It cuts the waiting before a batch starts, and it works well for models that answer in a single pass, like image classifiers or rankers. For LLMs it still has the static problem: once a batch starts, it runs until its longest answer ends.</p>
+  <p>Batching means running several requests through the model together, so each weight read serves many of them. The hard part is that requests arrive at different times, and their answers have different lengths. There are three ways to handle that.</p>
+  <h3>Static batching</h3>
+  <p><b>Static batching</b> waits for N requests, then runs them together until all are done. That wastes a huge amount of capacity, because the whole batch keeps running until the <i>longest</i> answer finishes. It's like a bus that can't pick anyone up until every passenger has reached their stop.</p>
+  <p>A worked example. Four requests start together, with answers of 10, 20, 30 and 100 tokens:</p>
+  <ul>
+    <li>Static batching runs 100 steps with 4 slots: 400 slot-steps.</li>
+    <li>Only 10 + 20 + 30 + 100 = 160 of them produce a token, so <b>60% of the batch's capacity is wasted</b>.</li>
+    <li>Any new request that arrives meanwhile waits up to 100 steps just to start.</li>
+  </ul>
+  <h3>Dynamic batching</h3>
+  <p><b>Dynamic batching</b> is the middle option: wait a short, fixed time (say 10 ms) or until the batch is full, then run whatever has arrived.</p>
+  <ul>
+    <li>It cuts the waiting before a batch starts.</li>
+    <li>It works well for models that answer in a single pass, like image classifiers or rankers.</li>
+    <li>For LLMs it still has the static problem: once a batch starts, it runs until its longest answer ends.</li>
+  </ul>
+  <p>The simulator compares static batching with the third option, continuous batching, described below it.</p>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Static vs continuous batching</span><span class="p-tag">Interactive</span></div>
@@ -99,7 +123,8 @@
   <div class="callout tip">
     <div class="ico">🔁</div>
     <div class="body"><div class="title">Continuous batching, in one sentence</div>
-      <p>After <i>every single decode step</i>, remove finished requests and let waiting ones in, so the batch is always as full as memory allows. It usually gives 2–5× the throughput of static batching at the same latency. It's the most important feature of a modern inference server (vLLM, TensorRT-LLM, TGI and SGLang all do it).</p></div>
+      <p>After <i>every single decode step</i>, remove finished requests and let waiting ones in, so the batch is always as full as memory allows.</p>
+      <p class="mb0">It usually gives 2–5× the throughput of static batching at the same latency. It's the most important feature of a modern inference server; vLLM, TensorRT-LLM, TGI and SGLang all do it.</p></div>
   </div>
 
     <figure class="seq" data-actors="Request A (long)|Request B (short)|Scheduler|GPU batch">
@@ -116,13 +141,21 @@
   </figure>
 
 <h2>The KV cache is the real constraint</h2>
-  <p>The <b>KV cache</b> stores the attention keys and values for every token so far, so the model doesn't have to reprocess the whole text at each step. <a href="14-transformers.html">Chapter 14</a> worked out its size: it grows with layers × width × context length × number of requests at once. That causes two problems:</p>
+  <p>The <b>KV cache</b> stores the attention keys and values for every token so far, so the model doesn't have to reprocess the whole text at each step. <a href="14-transformers.html">Chapter 14</a> worked out its size: it grows with layers × width × context length × number of requests at once.</p>
+  <p>Because it is so large, the KV cache, not compute, usually decides how many requests a GPU can serve. Managing it causes two problems:</p>
   <ul>
     <li><b>Fragmentation:</b> if you reserve room for the maximum possible length for each request, most of that room is never used.</li>
     <li><b>Eviction:</b> what do you do when memory runs out halfway through an answer?</li>
   </ul>
-  <p>Some real numbers. Take a 7B-class model with 32 layers and a width of 4,096, with no GQA, storing the cache in bf16. Each token needs a key and a value in every layer: 2 × 32 × 4,096 × 2 bytes ≈ <b>0.5 MB per token</b>. A 4,096-token context is then 2 GB for one request. On an 80 GB GPU with ~14 GB of weights, about 64 GB is left, enough for roughly 32 full-length requests.</p>
-  <p>Now suppose the average request actually uses 1,000 tokens. If you reserve 4,096 tokens of space for each one, about 75% of the reserved cache is never touched, and you fit 32 requests where the memory could have held about 128. That gap is exactly what paging recovers.</p>
+  <h3>Some real numbers</h3>
+  <p>Take a 7B-class model with 32 layers and a width of 4,096, with no GQA (grouped-query attention, which shares keys and values between heads), storing the cache in bf16:</p>
+  <ul>
+    <li>Each token needs a key and a value in every layer: 2 × 32 × 4,096 × 2 bytes ≈ <b>0.5 MB per token</b>.</li>
+    <li>A 4,096-token context is then 2 GB for one request.</li>
+    <li>On an 80 GB GPU with ~14 GB of weights, about 64 GB is left, enough for roughly 32 full-length requests.</li>
+  </ul>
+  <p>Now suppose the average request actually uses 1,000 tokens. If you reserve 4,096 tokens of space for each one, about 75% of the reserved cache is never touched. You fit 32 requests where the memory could have held about 128.</p>
+  <p>That gap is exactly what paging recovers. Paged attention, explained under the simulator, hands out cache memory only as it is needed.</p>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Contiguous reservation vs paged attention</span><span class="p-tag">Interactive</span></div>
@@ -148,22 +181,32 @@
         <tr><td><b>Chunked prefill</b></td><td>Long prompts are processed in pieces, so they stop holding up other users' answers</td><td>Slightly more complex scheduling</td></tr>
         <tr><td><b>Preemption / swapping</b></td><td>When memory runs out, pause a request instead of crashing</td><td>The paused request must be recomputed or copied out and back</td></tr>
         <tr><td><b>GQA / MQA</b> (<a href="14-transformers.html">Ch 14</a>)</td><td>8–64× smaller cache</td><td>A model design choice: it must be made before training</td></tr>
-        <tr><td><b>KV quantization (fp8/int8)</b></td><td>Store the cache in fewer bits: ~2× more requests at once</td><td>Small quality loss; measure it</td></tr>
+        <tr><td><b>KV quantisation (fp8/int8)</b></td><td>Store the cache in fewer bits: ~2× more requests at once</td><td>Small quality loss; measure it</td></tr>
         <tr><td><b>Disaggregated prefill/decode</b></td><td>Prefill and decode run on separate machines, each set up for its phase</td><td>An extra network hop to send the KV cache across</td></tr>
       </tbody>
     </table>
   </div>
 
   <h2>Capacity planning</h2>
-  <p>Before launch someone will ask “how many GPUs do we need?” Guess too low and latency collapses at peak; guess too high and you pay for idle hardware. The trick is to plan from <b>tokens</b>, not requests, and to size decode and prefill separately because they are limited by different things.</p>
-  <p>A worked example by hand. The per-GPU speeds here are made-up round numbers for the arithmetic; in practice you measure them for your model and hardware at your latency target.</p>
+  <p>Before launch, someone will ask “how many GPUs do we need?” Guess too low and latency collapses at peak; guess too high and you pay for idle hardware.</p>
+  <p>The trick is to plan from <b>tokens</b>, not requests. Size decode and prefill separately, because they are limited by different things.</p>
+  <h3>A worked example by hand</h3>
+  <p>The per-GPU speeds here are made-up round numbers for the arithmetic. In practice you measure them for your model and hardware at your latency target.</p>
   <ul>
     <li><b>Traffic:</b> 40 requests/s at peak, 2,000 input and 400 output tokens each.</li>
     <li><b>Decode:</b> 40 × 400 = 16,000 output tokens/s. If one GPU produces 2,000 tokens/s while staying under the TPOT target, you need 8 GPUs.</li>
     <li><b>Prefill:</b> 40 × 2,000 = 80,000 input tokens/s. A 40% prefix-cache hit rate removes 40% of that, leaving 48,000. At an assumed 20,000 tokens/s per GPU, that's 2.4, so 3 GPUs.</li>
     <li><b>Headroom:</b> (8 + 3) × 1.3 ≈ 15 GPUs, so a spike or a failed GPU doesn't break the SLO.</li>
   </ul>
-  <p>Check memory too. <b>Little's law</b> says the number of requests in progress equals arrival rate × time each one takes: 40/s × ~12 s ≈ 480 requests in flight at once. Each needs KV cache for about 2,400 tokens, so the whole fleet must hold 480 × 2,400 ≈ 1.15 million tokens of cache. If the fleet can't hold that, requests queue no matter how much compute you have.</p>
+  <h3>Check memory too</h3>
+  <p><b>Little's law</b> says the number of requests in progress equals the arrival rate × the time each one takes:</p>
+  <ul>
+    <li>40/s × ~12 s ≈ 480 requests in flight at once.</li>
+    <li>Each needs KV cache for about 2,400 tokens (2,000 in, 400 out).</li>
+    <li>So the whole fleet must hold 480 × 2,400 ≈ 1.15 million tokens of cache.</li>
+  </ul>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Compute is not enough</div>
+    <p class="mb0">If the fleet can't hold that much KV cache, requests queue no matter how much compute you have.</p></div></div>
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">How many GPUs do I need?</span><span class="p-tag">Interactive</span></div>
     <div class="panel-body">
@@ -182,31 +225,42 @@
     </div>
   </div>
 
-    <div class="callout usecase"><div class="ico">💬</div><div class="body"><div class="title">Real-world use case: Character.AI's serving costs</div><p>In a 2024 engineering post, Character.AI said it was serving more than 20,000 inference queries per second, and that it had cut its serving cost per query many times over since late 2022. The biggest lever it described was the KV cache. Architecture choices such as multi-query attention and sharing key/value caches across layers shrank cache size by more than 20×. A cache of past conversation turns kept on the servers let most turns reuse earlier work instead of recomputing the whole dialogue. It is this chapter's point at production scale: for chat, capacity is set by KV-cache memory, not raw FLOPs.</p></div></div>
+    <div class="callout usecase"><div class="ico">💬</div><div class="body"><div class="title">Real-world use case: Character.AI's serving costs</div><p>In a 2024 engineering post, Character.AI said it was serving more than 20,000 inference queries per second. It had cut its serving cost per query many times over since late 2022.</p><p>The biggest lever it described was the KV cache:</p><ul><li>Architecture choices such as multi-query attention and sharing key/value caches across layers shrank cache size by more than 20×.</li><li>A cache of past conversation turns, kept on the servers, let most turns reuse earlier work instead of recomputing the whole dialogue.</li></ul><p>It is this chapter's point at production scale: for chat, capacity is set by KV-cache memory, not raw FLOPs.</p></div></div>
 
 <h2>Scheduling and fairness</h2>
   <p>When everyone shares one pool of GPUs, a single 100k-token prompt can hold up everyone else. Real schedulers deal with this on purpose.</p>
-  <p>How bad is it? If a GPU prefills 10,000 tokens per second, a 100k-token prompt keeps it busy for 10 seconds. Without chunking, every other request on that GPU gets no new tokens during those 10 seconds: their answers freeze mid-sentence. With <b>chunked prefill</b>, the long prompt is fed in pieces of, say, 512 tokens, mixed in with the normal decode steps. Its own TTFT gets a little longer, but everyone else keeps streaming.</p>
+  <p>How bad is it? If a GPU prefills 10,000 tokens per second, a 100k-token prompt keeps it busy for 10 seconds.</p>
+  <ul>
+    <li><b>Without chunking,</b> every other request on that GPU gets no new tokens during those 10 seconds: their answers freeze mid-sentence.</li>
+    <li><b>With chunked prefill,</b> the long prompt is fed in pieces of, say, 512 tokens, mixed in with the normal decode steps. Its own TTFT gets a little longer, but everyone else keeps streaming.</li>
+  </ul>
+  <p>Two policies keep a shared pool fair:</p>
 
   <div class="split">
     <div class="card"><h4 class="mt0">Prioritise by class</h4><p class="small mb0">Live chat, background batch jobs and internal testing shouldn't compete as equals. Give them separate queues with weights, or entirely separate GPU pools, so a batch job can never push live chat's p95 latency past its target.</p></div>
-    <div class="card"><h4 class="mt0">Bound the damage</h4><p class="small mb0">Split long prefills into chunks, cap the output tokens per request, and only accept as many requests as memory allows. When you're full, <b>shed load</b>: reject quickly with a clear HTTP 429 (“too many requests”) instead of accepting work that will time out. A queue that grows without limit is an outage in slow motion.</p></div>
+    <div class="card"><h4 class="mt0">Bound the damage</h4><p class="small">Split long prefills into chunks, cap the output tokens per request, and only accept as many requests as memory allows.</p><p class="small mb0">When you're full, <b>shed load</b>: reject quickly with a clear HTTP 429 (“too many requests”) instead of accepting work that will time out. A queue that grows without limit is an outage in slow motion.</p></div>
   </div>
 
   <div class="callout danger">
     <div class="ico">🌀</div>
     <div class="body"><div class="title">Retries are dangerous here</div>
-      <p>Say a client gives up on a 30-second answer and retries three times. The server is already overloaded, and now it has triple the work, because the original requests are usually still running. This is the classic <b>retry storm</b>. Defences:</p>
+      <p>Say a client gives up on a 30-second answer and retries three times. The server is already overloaded, and now it has triple the work, because the original requests are usually still running. This is the classic <b>retry storm</b>.</p>
+      <p>Defences:</p>
       <ul class="mb0">
         <li>Use long, explicit client timeouts.</li>
         <li>Stop the server-side work when the client disconnects (streaming lets you notice this).</li>
         <li>Retry only on failures that happen fast.</li>
         <li>Always add random delay (<b>jitter</b>) to retries, and use a <b>circuit breaker</b> that stops calling a failing service for a while.</li>
       </ul>
-      <p>Why random? If 1,000 clients all fail at the same moment and each retries after exactly 1 second, all 1,000 retries arrive together and overload the server again. <b>Exponential backoff</b> (wait 1 s, then 2 s, then 4 s) spaces out each client's attempts, and jitter (a random amount added to each wait) spreads different clients apart so they don't arrive in waves.</p></div>
+      <p>Why random? If 1,000 clients all fail at the same moment and each retries after exactly 1 second, all 1,000 retries arrive together and overload the server again.</p>
+      <ul class="mb0">
+        <li><b>Exponential backoff</b> (wait 1 s, then 2 s, then 4 s) spaces out each client's attempts.</li>
+        <li><b>Jitter</b> (a random amount added to each wait) spreads different clients apart, so they don't arrive in waves.</li>
+      </ul></div>
   </div>
 
   <h2>Reliability patterns</h2>
+  <p>A serving system will be overloaded or partly broken at some point. These patterns keep it answering, or failing cleanly, when that happens.</p>
   <div class="table-wrap">
     <table class="t">
       <thead><tr><th>Pattern</th><th>What it does</th></tr></thead>
@@ -223,10 +277,15 @@
 
   <div class="callout tip">
     <div class="ico">🚀</div>
-    <div class="body"><div class="title">Autoscale on queue depth, not utilization</div>
-      <p>GPU utilization reads close to 100% whenever anything at all is running. So it tells you nothing about whether you have enough capacity. Instead, scale on <b>queue wait time</b>, or on waiting requests per copy of the model. That's what actually drives your latency.</p>
-      <p>For example, suppose your TTFT target is 1 s and prefill takes 300 ms. Then requests can afford to wait at most about 700 ms in the queue. Set the scale-up trigger well below that, say when the p95 queue wait passes 300 ms, so new capacity arrives before the target is broken.</p>
-      <p>And remember the <b>cold start</b>: if a new copy takes four minutes to load its weights, you must scale up at least four minutes before the demand arrives. Or keep a warm pool ready.</p></div>
+    <div class="body"><div class="title">Autoscale on queue depth, not utilisation</div>
+      <p>GPU utilisation reads close to 100% whenever anything at all is running. So it tells you nothing about whether you have enough capacity. Instead, scale on <b>queue wait time</b>, or on waiting requests per copy of the model. That's what actually drives your latency.</p>
+      <p>For example, suppose your TTFT target is 1 s and prefill takes 300 ms:</p>
+      <ul>
+        <li>Requests can afford to wait at most about 700 ms in the queue.</li>
+        <li>Set the scale-up trigger well below that, say when the p95 queue wait passes 300 ms.</li>
+        <li>New capacity then arrives before the target is broken.</li>
+      </ul>
+      <p class="mb0">And remember the <b>cold start</b>: if a new copy takes four minutes to load its weights, you must scale up at least four minutes before the demand arrives. Or keep a warm pool ready.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -243,12 +302,12 @@
     <p class="small" style="margin:10px 0 0"><b>Warm-up:</b> Why does continuous batching help so much more for LLMs than for image classifiers?</p>
     <details class="ans"><summary>How a strong answer sounds</summary><div>Two reasons. First, answer lengths vary wildly, so in a static batch most slots sit idle waiting for the longest one. In image classification, every item finishes in a single pass. Second, decode is limited by memory speed: every step reads all the weights from GPU memory (HBM), whatever the batch size. So adding more sequences to the batch costs almost no extra time and multiplies throughput. Continuous batching takes advantage of both by refilling the batch after every single decode step.</div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> p95 TTFT has degraded from 800 ms to 6 s with no traffic change. How do you diagnose it?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Split TTFT into queue time and prefill time. They have completely different causes.
-      <ul class="mb0">
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Split TTFT into queue time and prefill time. They have completely different causes.</p>
+      <ul>
         <li><b>If queue time grew,</b> the server can't accept requests fast enough. Check how full the KV cache is and how often requests get paused (preempted): a few very long contexts can eat the memory that concurrency depends on. Also check whether a batch job started sharing the pool.</li>
         <li><b>If prefill time grew,</b> look at input lengths (maybe a client started sending much bigger prompts), the prefix-cache hit rate (a prompt change can break it; this is very common), and whether chunked prefill is on so long prompts don't block others.</li>
       </ul>
-      Then confirm with per-request logs of input tokens, cache hits, queue time and prefill time. Having those logs is what turns this into a five-minute investigation instead of a day.</div></details>
+      <p class="mb0">Then confirm with per-request logs of input tokens, cache hits, queue time and prefill time. Having those logs is what turns this into a five-minute investigation instead of a day.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->
@@ -267,7 +326,7 @@
     <ul>
       <li>Prefill is limited by compute, decode by memory speed. Measure TTFT and TPOT separately.</li>
       <li>Continuous batching refills the batch after every decode step. It's the biggest throughput win.</li>
-      <li>The KV cache limits how many requests fit at once. Paging, prefix reuse, GQA and quantization all win space back.</li>
+      <li>The KV cache limits how many requests fit at once. Paging, prefix reuse, GQA and quantisation all win space back.</li>
       <li>Plan GPUs from token volume and a latency target. Autoscale on queue length, with warm pools ready.</li>
       <li>Design for overload: shed load, cap output length, cancel abandoned work, fall back to smaller models.</li>
     </ul>
@@ -282,7 +341,7 @@
       <div class="opts">
         <button class="opt">Total throughput in tokens/second</button>
         <button class="opt">p95 time to first token</button>
-        <button class="opt">GPU utilization</button>
+        <button class="opt">GPU utilisation</button>
         <button class="opt">Average request duration</button>
       </div>
       <div class="explain">Users judge the app by the wait before anything appears. After that, text only needs to stream faster than they can read.</div>
@@ -313,12 +372,12 @@
     <div class="quiz" data-answer="3">
       <p class="q">Which autoscaling signal is most appropriate for an LLM serving pool?</p>
       <div class="opts">
-        <button class="opt">GPU utilization percentage</button>
-        <button class="opt">CPU utilization</button>
+        <button class="opt">GPU utilisation percentage</button>
+        <button class="opt">CPU utilisation</button>
         <button class="opt">Requests per second</button>
         <button class="opt">Queue wait time</button>
       </div>
-      <div class="explain">GPU utilization hits its maximum straight away, so it can't tell you how much room is left. Queue length maps directly to your latency target. And scale up ahead of demand by at least the time a new copy takes to start.</div>
+      <div class="explain">GPU utilisation hits its maximum straight away, so it can't tell you how much room is left. Queue length maps directly to your latency target. And scale up ahead of demand by at least the time a new copy takes to start.</div>
     </div>
 
     <div class="quiz" data-answer="1">

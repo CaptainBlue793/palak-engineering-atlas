@@ -27,8 +27,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 26</span><span class="pill">Advanced</span><span class="pill">⏱ 50 min</span></div>
     <h1>Inference Engines &amp; <span class="grad">Batching</span></h1>
-    <p class="lead">Chapter 16 showed that generating one token for one sequence leaves the GPU mostly idle, and that a batch of 64 costs barely more per step than a batch of 1. An inference engine's job is to turn that into throughput for real traffic, where requests arrive at random times, with different prompt lengths, and finish at different moments.</p>
-    <p class="lead">This chapter builds a small engine from scratch, about 80 lines around Qwen2.5-0.5B-Instruct, and serves the same 64 requests three ways. One at a time it produced 75 tokens a second and the median request waited <b>77 seconds</b> for its first token. Static batches raised throughput to 993 tokens a second. Continuous batching, where requests join and leave the batch at every step, reached 1,115 and cut the median wait to <b>0.02 seconds</b>. It also showed that batched bf16 outputs are not the same as unbatched ones, and why.</p>
+    <p class="lead">Chapter 16 showed that generating one token for one sequence leaves the GPU mostly idle, and that a batch of 64 costs barely more per step than a batch of 1.</p>
+    <p class="lead">An inference engine's job is to turn that into throughput for real traffic, where requests arrive at random times, with different prompt lengths, and finish at different moments. This chapter builds one and measures three ways of scheduling it.</p>
     <ul class="objectives">
       <li><span>Serve requests one at a time, in static batches and with continuous batching</span></li>
       <li><span>Measure throughput, time to first token and end-to-end latency under load</span></li>
@@ -49,16 +49,56 @@
     </div>
   </div>
 
+  <div class="callout house"><div class="ico">🧪</div><div class="body"><div class="title">The experiment behind this chapter</div>
+<p>A small engine was built from scratch and used to serve the same requests three ways:</p>
+<ul>
+<li><b>Engine:</b> about 80 lines around Qwen2.5-0.5B-Instruct, in bf16, on an RTX 5070 Ti.</li>
+<li><b>Requests:</b> 64 prompts from UltraFeedback's held-out set, each answered greedily with up to 256 new tokens.</li>
+<li><b>Traffic:</b> requests arriving at 2 or 8 a second, or all at once.</li>
+<li><b>Compared:</b> one request at a time, static batches, and continuous batching (requests join and leave the batch at every step).</li>
+</ul>
+<p class="mb0">Headline results: one at a time, the engine produced 75 tokens a second and the median request waited <b>77 seconds</b> for its first token. Static batches raised throughput to 993 tokens a second. Continuous batching reached 1,115 and cut the median wait to <b>0.02 seconds</b>. The experiment also showed that batched bf16 outputs are not the same as unbatched ones, and why.</p>
+</div></div>
+
   <h2>One request at a time</h2>
-  <p>The test: 64 prompts from UltraFeedback's held-out set (35 to 301 tokens, median 73), each answered greedily with up to 256 new tokens; 42 of the 64 replies ran to that limit. Requests arrive as a Poisson stream, at 2 or 8 a second, or all at once. Served one at a time, a request is prefilled (its whole prompt in one forward pass, Chapter 16) and then decoded token by token until it ends. A single sequence decoded at about 75 tokens a second, 13 ms a token, much of it Python and kernel-launch overhead in the model's forward pass rather than arithmetic.</p>
-  <p>That rate does not change with load, so the queue grows. At 8 requests a second the 64 requests arrived within 8 seconds and the last finished 163 seconds after the start; the median request waited 77 seconds before its first token and 80 seconds for its whole reply. For an interactive product that is a failure, even though the GPU was "busy" the whole time.</p>
+  <p>The simplest server handles one request at a time. Each request is prefilled (its whole prompt in one forward pass, <a href="16-the-kv-cache.html">Chapter 16</a>) and then decoded token by token until it ends. Only then does the next request start.</p>
+  <h3>The test traffic</h3>
+  <ul>
+    <li><b>Prompts:</b> 64 from UltraFeedback's held-out set, 35 to 301 tokens long (median 73).</li>
+    <li><b>Replies:</b> greedy, with up to 256 new tokens; 42 of the 64 replies ran to that limit.</li>
+    <li><b>Arrivals:</b> a Poisson stream (random, independent arrivals) at 2 or 8 requests a second, or all 64 at once.</li>
+  </ul>
+  <h3>What happened</h3>
+  <p>A single sequence decoded at about 75 tokens a second, 13 ms a token. Much of that time was Python and kernel-launch overhead in the model's forward pass, not arithmetic.</p>
+  <p>That rate does not change with load, so the queue grows. At 8 requests a second:</p>
+  <ul>
+    <li>All 64 requests arrived within 8 seconds.</li>
+    <li>The last one finished 163 seconds after the start.</li>
+    <li>The median request waited 77 seconds before its first token, and 80 seconds for its whole reply.</li>
+  </ul>
+  <p>For an interactive product that is a failure, even though the GPU was "busy" the whole time.</p>
 
   <h2>Static batching</h2>
-  <p>Static batching collects the requests that are waiting, up to 32, prefills each, and decodes them together, one token for every sequence per step. The batch keeps going until its last sequence finishes; only then are new requests admitted. Sequences that end early sit idle in the batch, and requests that arrive meanwhile wait for the whole batch.</p>
-  <p>Batches are left-padded to a common length so that every sequence's newest token is in the same column; an attention mask hides the padding, and each sequence keeps its own position numbers, so its rotary positions are unaffected. At 8 requests a second static batching produced 993 tokens a second, 13 times the one-at-a-time rate, but the median request still waited 2.2 seconds for its first token, and 4.5 seconds at the 95th percentile, because it arrived while a batch was running.</p>
+  <p>Static batching serves several requests together, so each decode step produces one token for every sequence in the batch. It works like this:</p>
+  <ol>
+    <li>Collect the requests that are waiting, up to 32.</li>
+    <li>Prefill each one.</li>
+    <li>Decode them together, one token for every sequence per step.</li>
+    <li>Keep going until the batch's last sequence finishes; only then admit new requests.</li>
+  </ol>
+  <p>The weakness is in step 4. Sequences that end early sit idle in the batch, and requests that arrive meanwhile wait for the whole batch.</p>
+  <h3>Padding and positions</h3>
+  <p>Batches are left-padded to a common length, so that every sequence's newest token is in the same column. An attention mask hides the padding. Each sequence keeps its own position numbers, so its rotary positions are unaffected.</p>
+  <h3>Result</h3>
+  <p>At 8 requests a second, static batching produced 993 tokens a second, 13 times the one-at-a-time rate. But the median request still waited 2.2 seconds for its first token, and 4.5 seconds at the 95th percentile, because it arrived while a batch was running.</p>
 
   <h2>Continuous batching</h2>
-  <p>Continuous batching, introduced by the Orca system in 2022 and used by every major engine since, admits waiting requests and retires finished ones at <i>every</i> decode step. A new request is prefilled and joins the running batch at the next step; a finished one leaves at once, freeing its slot. The whole scheduler is a loop:</p>
+  <p>Continuous batching admits waiting requests and retires finished ones at <i>every</i> decode step. It was introduced by the Orca system in 2022 and has been used by every major engine since.</p>
+  <ul>
+    <li>A new request is prefilled and joins the running batch at the next step.</li>
+    <li>A finished request leaves at once, freeing its slot.</li>
+  </ul>
+  <p>The whole scheduler is a loop:</p>
 <pre class="code"><span class="k">while</span> waiting <span class="k">or</span> batch.seqs:
     <span class="k">for</span> s <span class="k">in</span> [s <span class="k">for</span> s <span class="k">in</span> waiting <span class="k">if</span> s.arrival &lt;= <span class="f">now</span>()][:max_batch - <span class="f">len</span>(batch.seqs)]:
         first, kv = <span class="f">prefill</span>(s.prompt)                    <span class="c"># first token now: this sets time to first token</span>
@@ -66,33 +106,69 @@
     <span class="k">for</span> s, t <span class="k">in</span> <span class="f">zip</span>(batch.seqs, batch.<span class="f">step</span>()):          <span class="c"># one token for every running sequence</span>
         s.out.<span class="f">append</span>(t)
     batch.<span class="f">remove</span>([i <span class="k">for</span> i, s <span class="k">in</span> <span class="f">enumerate</span>(batch.seqs) <span class="k">if</span> <span class="f">finished</span>(s)])   <span class="c"># leave at once</span></pre>
+  <h3>The three modes compared</h3>
+  <p>All three served the same 64 requests arriving at 8 a second. Static and continuous batching both allowed up to 32 sequences in a batch. Latency is the time from arrival to the end of the whole reply.</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>8 requests a second</th><th>Throughput</th><th>Time to first token, median / p95</th><th>Latency, median / p95</th><th>Total time</th></tr></thead>
     <tbody>
       <tr><td>One at a time</td><td>75 tok/s</td><td>76.7 / 148.6 s</td><td>80.1 / 152.0 s</td><td>163.5 s</td></tr>
-      <tr><td>Static batches of up to 32</td><td>993 tok/s</td><td>2.19 / 4.52 s</td><td>5.52 / 8.39 s</td><td>12.3 s</td></tr>
-      <tr><td><b>Continuous batching, up to 32</b></td><td><b>1,115 tok/s</b></td><td><b>0.023 / 0.039 s</b></td><td><b>4.31 / 4.64 s</b></td><td>11.1 s</td></tr>
+      <tr><td>Static</td><td>993 tok/s</td><td>2.19 / 4.52 s</td><td>5.52 / 8.39 s</td><td>12.3 s</td></tr>
+      <tr><td><b>Continuous</b></td><td><b>1,115 tok/s</b></td><td><b>0.023 / 0.039 s</b></td><td><b>4.31 / 4.64 s</b></td><td>11.1 s</td></tr>
     </tbody>
   </table>
-  <p>At 2 requests a second the same pattern held: 75, 337 and 380 tokens a second (throughput there is limited by how fast requests arrive), and continuous batching's median wait for a first token was 0.022 seconds against 2.09 for static batches. With all 64 requests arriving at once, continuous batching finished in 9.2 seconds at 1,322 tokens a second, 18 times faster than one at a time, though the median request then waited 0.66 seconds for a free slot, since only 32 fit at once.</p>
+  </div>
+  <h3>Other arrival rates</h3>
+  <ul>
+    <li><b>2 requests a second:</b> the same pattern held, at 75, 337 and 380 tokens a second. Throughput there is limited by how fast requests arrive. Continuous batching's median wait for a first token was 0.022 seconds, against 2.09 for static batches.</li>
+    <li><b>All 64 at once:</b> continuous batching finished in 9.2 seconds at 1,322 tokens a second, 18 times faster than one at a time. The median request then waited 0.66 seconds for a free slot, since only 32 fit at once.</li>
+  </ul>
 
   <h2>Throughput vs time to first token</h2>
-  <p>Two numbers describe a serving system, and users feel them differently. <b>Time to first token</b> (TTFT) is how long before anything appears; it is set by queueing plus the prefill of the prompt. <b>Time per output token</b> is how fast the text then streams; it is set by the decode step, which grows slowly with batch size. Throughput is what the operator pays for. Static batching trades TTFT for throughput; continuous batching improved both here, because it never holds a slot for a finished sequence or a waiting request for a running batch.</p>
-  <p>The trade does not disappear, it moves. Larger batches raise throughput and slow every step, so engines cap the batch size, and a long prompt's prefill delays every running sequence's next token while it runs. Engines such as vLLM and SGLang split long prefills into chunks interleaved with decode steps, and some systems run prefill and decode on separate GPUs. Service targets are usually set on the 95th or 99th percentile of both TTFT and time per output token, not the median.</p>
+  <p>Several numbers describe a serving system, and users and operators feel them differently:</p>
+  <ul>
+    <li><b>Time to first token</b> (TTFT): how long before anything appears. It is set by queueing plus the prefill of the prompt.</li>
+    <li><b>Time per output token:</b> how fast the text then streams. It is set by the decode step, which grows slowly with batch size.</li>
+    <li><b>Throughput:</b> total tokens a second, which is what the operator pays for.</li>
+  </ul>
+  <p>Static batching trades TTFT for throughput. Continuous batching improved both here, because it never holds a slot for a finished sequence, and never makes a waiting request wait for a running batch.</p>
+  <h3>The trade moves, it does not disappear</h3>
+  <p>Larger batches raise throughput but slow every step, so engines cap the batch size. A long prompt's prefill also delays every running sequence's next token while it runs. Engines respond in two ways:</p>
+  <ul>
+    <li>vLLM and SGLang split long prefills into chunks, interleaved with decode steps.</li>
+    <li>Some systems run prefill and decode on separate GPUs.</li>
+  </ul>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice</div>
+    <p class="mb0">Service targets are usually set on the 95th or 99th percentile of both TTFT and time per output token, not on the median.</p>
+  </div></div>
 
   <h2>Paged attention</h2>
-  <p>Every running sequence needs its KV cache, 12,288 bytes a token for this model (Chapter 16). Early engines allocated each request's cache as one contiguous block sized for the longest it might become. For the 64 requests here, measured from their real lengths:</p>
+  <p>Every running sequence needs its KV cache, 12,288 bytes a token for this model (<a href="16-the-kv-cache.html">Chapter 16</a>). How that memory is allocated decides how many sequences fit at once.</p>
+  <p>Early engines allocated each request's cache as one contiguous block, sized for the longest the request might become. The table compares that with paging for the 64 requests here, computed from their real lengths:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>KV allocation for the 64 requests</th><th>Tokens reserved</th><th>Memory</th><th>Wasted</th></tr></thead>
     <tbody>
-      <tr><td>Actually used (prompt + reply)</td><td>18,737</td><td>220 MB</td><td>—</td></tr>
-      <tr><td>Contiguous, reserved for the full 32,768-token context</td><td>2,097,152</td><td>24.0 GB</td><td><b>99.1%</b></td></tr>
-      <tr><td>Contiguous, reserved for prompt + 256 new tokens</td><td>22,932</td><td>269 MB</td><td>18.3%</td></tr>
-      <tr><td>Paged, blocks of 64 tokens</td><td>20,480</td><td>240 MB</td><td>8.5%</td></tr>
-      <tr><td><b>Paged, blocks of 16 tokens</b></td><td><b>19,232</b></td><td><b>225 MB</b></td><td><b>2.6%</b></td></tr>
+      <tr><td>Actually used</td><td>18,737</td><td>220 MB</td><td>—</td></tr>
+      <tr><td>Full context</td><td>2,097,152</td><td>24.0 GB</td><td><b>99.1%</b></td></tr>
+      <tr><td>Prompt + 256</td><td>22,932</td><td>269 MB</td><td>18.3%</td></tr>
+      <tr><td>Paged, 64</td><td>20,480</td><td>240 MB</td><td>8.5%</td></tr>
+      <tr><td><b>Paged, 16</b></td><td><b>19,232</b></td><td><b>225 MB</b></td><td><b>2.6%</b></td></tr>
     </tbody>
   </table>
-  <p><b>Paged attention</b> (vLLM, 2023) borrows virtual memory's idea: the cache is split into fixed blocks of, say, 16 tokens, allocated on demand as a sequence grows, and a per-sequence block table maps positions to blocks anywhere in memory. Waste is then at most one partly filled block per sequence, 2.6% here, so far more sequences fit in the same memory, which is what lets the batch, and so the throughput, grow. Shared blocks also let requests with a common prefix, such as one system prompt, share its cache. The engine here does not page: it pads every sequence's cache to the longest in the batch, which is exactly the kind of waste paging removes, and its cache peaked at 184 MB for 32 sequences.</p>
+  </div>
+  <p class="small">Key: <b>Actually used</b> = prompt + reply tokens. <b>Full context</b> = contiguous, reserved for the full 32,768-token context. <b>Prompt + 256</b> = contiguous, reserved for the prompt plus 256 new tokens. <b>Paged, 64</b> and <b>Paged, 16</b> = paged, in blocks of 64 or 16 tokens.</p>
+  <h3>How paging works</h3>
+  <p><b>Paged attention</b> (vLLM, 2023) borrows the idea of virtual memory from operating systems:</p>
+  <ul>
+    <li>The cache is split into fixed blocks of, say, 16 tokens.</li>
+    <li>Blocks are allocated on demand as a sequence grows.</li>
+    <li>A per-sequence block table maps positions to blocks anywhere in memory.</li>
+  </ul>
+  <p>Waste is then at most one partly filled block per sequence, 2.6% here. Far more sequences fit in the same memory, which is what lets the batch, and so the throughput, grow. Shared blocks also let requests with a common prefix, such as one system prompt, share its cache.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The engine here does not page</div>
+    <p class="mb0">It pads every sequence's cache to the longest in the batch, which is exactly the kind of waste paging removes. Its cache peaked at 184 MB for 32 sequences.</p>
+  </div></div>
   <figure class="flow">
     <ol>
       <li data-k="start"><b>Request arrives</b> and is queued</li>
@@ -105,7 +181,23 @@
   </figure>
 
   <h2>Batching changes the numbers</h2>
-  <p>One check did not come out clean. With greedy decoding, the same request should give the same tokens whether it runs alone or in a batch, but in bf16 only 17 of the 64 did. On 32 requests the first differing token came anywhere from position 4 to 239, median 68. Run in fp32, all 32 were identical, so the engine's masking and positions are right and the cause is arithmetic: a batched matrix multiply may add the same numbers in a different order, bf16 keeps about 3 significant digits, and when two candidate tokens are nearly tied a rounding difference flips the choice, after which the two replies go their own ways. Production engines behave the same way. Outputs depend on what else is in the batch unless the kernels are specifically written to be batch-invariant, which matters for anyone who expects a fixed prompt and temperature 0 to be reproducible.</p>
+  <p>With greedy decoding, the same request should give the same tokens whether it runs alone or in a batch. One check of this did not come out clean.</p>
+  <h3>What was measured</h3>
+  <ul>
+    <li><b>In bf16:</b> only 17 of the 64 requests gave identical replies batched and alone.</li>
+    <li><b>Where they split:</b> on 32 requests, the first differing token came anywhere from position 4 to 239, median 68.</li>
+    <li><b>In fp32:</b> all 32 were identical, so the engine's masking and positions are right.</li>
+  </ul>
+  <h3>Why: rounding, not a bug</h3>
+  <p>The cause is arithmetic, in three steps:</p>
+  <ol>
+    <li>A batched matrix multiply may add the same numbers in a different order.</li>
+    <li>bf16 keeps only about 3 significant digits, so a different order can round to a slightly different result.</li>
+    <li>When two candidate tokens are nearly tied, that rounding difference flips the choice, and after that the two replies go their own ways.</li>
+  </ol>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Temperature 0 is not reproducible by default</div>
+    <p class="mb0">Production engines behave the same way. Outputs depend on what else is in the batch unless the kernels are specifically written to be batch-invariant. This matters for anyone who expects a fixed prompt and temperature 0 to give the same reply every time.</p>
+  </div></div>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Serving lab</span><span class="p-tag">Measured</span></div>
@@ -126,7 +218,7 @@
 
   <div class="callout usecase">
     <div class="ico">🚦</div>
-    <div class="body"><div class="title">Use case: serving a chat model to many users</div><p>Every hosted chat product runs an engine like vLLM, SGLang, TensorRT-LLM or Hugging Face's TGI, and all of them do continuous batching with paged KV memory, because the measurements here are what the economics look like: the difference between 75 and 1,115 tokens a second on the same GPU is the difference between one GPU per few users and one per hundreds. Operators then tune the maximum batch size and prefill chunking against their latency targets, add prefix caching for shared system prompts, and watch the 95th-percentile time to first token, which is what users notice first.</p></div>
+    <div class="body"><div class="title">Use case: serving a chat model to many users</div><p>Every hosted chat product runs an engine like vLLM, SGLang, TensorRT-LLM or Hugging Face's TGI. All of them do continuous batching with paged KV memory, because the measurements here are what the economics look like: the difference between 75 and 1,115 tokens a second on the same GPU is the difference between one GPU per few users and one per hundreds.</p><p>Operators then tune the maximum batch size and prefill chunking against their latency targets, and add prefix caching for shared system prompts. They watch the 95th-percentile time to first token, which is what users notice first.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -141,9 +233,9 @@
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> What is continuous batching, and why does it help?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Decoding one token for one sequence leaves a GPU mostly idle, so engines decode many sequences together. Static batching forms a batch, runs it until every sequence finishes, and only then admits new requests, so finished sequences waste slots and new requests wait. Continuous batching makes scheduling decisions every decode step: finished sequences leave immediately and waiting requests are prefilled and join at the next step. In my from-scratch engine on Qwen2.5-0.5B, serving 64 requests arriving at 8 a second, one-at-a-time gave 75 tokens a second with a 77-second median wait for the first token; static batches of 32 gave 993 tokens a second and a 2.2-second wait; continuous batching gave 1,115 tokens a second and a 0.02-second wait.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Decoding one token for one sequence leaves a GPU mostly idle, so engines decode many sequences together. Static batching forms a batch, runs it until every sequence finishes, and only then admits new requests, so finished sequences waste slots and new requests wait.</p><p>Continuous batching makes scheduling decisions every decode step: finished sequences leave immediately, and waiting requests are prefilled and join at the next step.</p><p>In my from-scratch engine on Qwen2.5-0.5B, serving 64 requests arriving at 8 a second, one at a time gave 75 tokens a second with a 77-second median wait for the first token. Static batches of 32 gave 993 tokens a second and a 2.2-second wait. Continuous batching gave 1,115 tokens a second and a 0.02-second wait.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Why does vLLM page the KV cache, and what does it buy?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Because the cache is the memory that limits batch size, and a request's final length is unknown when it starts. Contiguous allocation has to reserve for the worst case: for my 64 requests, reserving the full 32k context would have needed 24 GB for 220 MB of real cache, 99.1% waste, and even reserving prompt plus the 256-token limit wasted 18%. Paging allocates fixed blocks of, say, 16 tokens on demand through a block table, so waste is at most one partial block per sequence, 2.6% here. That lets many more sequences run at once, which raises throughput, and blocks can be shared between requests with the same prefix. The cost is an attention kernel that gathers keys and values through the block table.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Because the cache is the memory that limits batch size, and a request's final length is unknown when it starts. Contiguous allocation has to reserve for the worst case. For my 64 requests, reserving the full 32k context would have needed 24 GB for 220 MB of real cache, 99.1% waste, and even reserving the prompt plus the 256-token limit wasted 18%.</p><p>Paging allocates fixed blocks of, say, 16 tokens on demand through a block table, so waste is at most one partial block per sequence, 2.6% here. That lets many more sequences run at once, which raises throughput, and blocks can be shared between requests with the same prefix.</p><p>The cost is an attention kernel that gathers keys and values through the block table.</p></div></details>
   </div></div>
 
   <div class="takeaways">

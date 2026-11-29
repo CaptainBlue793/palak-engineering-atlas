@@ -39,8 +39,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 12</span><span class="pill">Intermediate</span><span class="pill">⏱ 45 min</span></div>
     <h1>The Buffer <span class="grad">Pool</span></h1>
-    <p class="lead">A database is much larger than the memory of the machine it runs on, and reading a page from disk takes a thousand times longer than reading it from memory. So every database keeps a set of pages in RAM and tries to make sure that the next page a query asks for is already there. That set is the <b>buffer pool</b>.</p>
-    <p class="lead">Every read and every write of table and index data goes through it. Which pages it holds, which one it gives up when it needs room, and when a changed page is written back to disk decide whether a query takes a millisecond or a second. This chapter covers how the pool works, the eviction policies and their weaknesses, and how to size it.</p>
+    <p class="lead">A database is much larger than its server's memory, and reading a page from disk takes a thousand times longer than reading it from memory. So every database keeps a set of pages in RAM, the <b>buffer pool</b>, and tries to have the next page a query wants already there.</p>
+    <p class="lead">Every read and write of table and index data goes through the pool. Which pages it holds, which it gives up, and when it writes changes back decide whether a query takes a millisecond or a second. This chapter covers how the pool works, the eviction policies and their weaknesses, and how to size it.</p>
     <ul class="objectives">
       <li><span>Explain what the buffer pool is and the path a page takes into it</span></li>
       <li><span>Say what a pin count and a dirty flag are for, and who writes dirty pages to disk</span></li>
@@ -62,8 +62,18 @@
   </div>
 
   <h2>Why a buffer pool</h2>
-  <p>The buffer pool is an array of <b>frames</b> in shared memory, each the size of one page, 8 KB. Beside it are a hash table that maps "page 412 of table <code>orders</code>" to the frame holding it, and a small descriptor for each frame. In PostgreSQL the pool's size is the setting <code>shared_buffers</code>, and all the server's processes share the one pool.</p>
-  <p>No part of the database reads a table file directly. The executor, the index code and VACUUM all ask the <b>buffer manager</b> for a page by its identity, and get back a frame. If the page is in the pool, that is a <b>hit</b> and costs a hash lookup. If it isn't, it is a <b>miss</b>: the buffer manager must find a frame to put it in, which usually means removing another page, and then read it from the file.</p>
+  <p>The buffer pool is the database's own cache of disk pages in memory. It has three parts:</p>
+  <ul>
+    <li><b>Frames:</b> an array of slots in shared memory, each the size of one page, 8 KB.</li>
+    <li><b>A hash table</b> that maps a page's identity, such as "page 412 of table <code>orders</code>", to the frame holding it.</li>
+    <li><b>A small descriptor</b> for each frame, described in the next section.</li>
+  </ul>
+  <p>In PostgreSQL the pool's size is the setting <code>shared_buffers</code>, and all the server's processes share the one pool.</p>
+  <p>No part of the database reads a table file directly. The executor, the index code and VACUUM all ask the <b>buffer manager</b> for a page by its identity, and get back a frame. There are two outcomes:</p>
+  <ul>
+    <li><b>A hit:</b> the page is in the pool. It costs a hash lookup.</li>
+    <li><b>A miss:</b> it isn't. The buffer manager must find a frame to put it in, which usually means removing another page, and then read it from the file.</li>
+  </ul>
   <figure class="seq" data-actors="Backend|Buffer manager|Buffer pool|Disk">
     <ol>
       <li data-m="0>1">I need page 412 of orders</li>
@@ -79,6 +89,7 @@
   </figure>
 
   <h2>Pin counts and dirty flags</h2>
+  <p>Each frame has a descriptor: a few fields that say what the frame holds and who is using it. The buffer manager reads them on every request.</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>In each frame's descriptor</th><th>Meaning</th><th>Used for</th></tr></thead>
@@ -91,8 +102,15 @@
       </tbody>
     </table>
   </div>
-  <p>A <b>pin</b> is a promise that the page will stay where it is while it is being read. A query pins a page, looks at the tuples it wants, and unpins it, usually within microseconds. A page that is always pinned by somebody can never be evicted, which is one reason why a cursor left open in the middle of a scan is a bad idea.</p>
-  <p>A <b>dirty</b> page is one that has been changed in memory. The change is already safe, because it was recorded in the WAL before COMMIT returned (<a href="10-transactions-acid.html">Chapter 10</a>), so there is no hurry to write the page itself. That delay is deliberate: a page that is updated a hundred times in a minute is written once. Three processes do the writing:</p>
+  <p>A <b>pin</b> is a promise that the page will stay where it is while it is being read. A query pins a page, looks at the tuples it wants, and unpins it, usually within microseconds.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Pinned pages can't leave</div>
+    <p class="mb0">A page that is always pinned by somebody can never be evicted. That is one reason why a cursor left open in the middle of a scan is a bad idea.</p>
+  </div></div>
+  <p>A <b>dirty</b> page is one that has been changed in memory but not yet written to its file. The change is already safe, because it was recorded in the WAL (write-ahead log) before COMMIT returned (<a href="10-transactions-acid.html">Chapter 10</a>). So there is no hurry to write the page itself.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">Why the delay is deliberate</div>
+    <p class="mb0">A page that is updated a hundred times in a minute is written once, not a hundred times.</p>
+  </div></div>
+  <p>Three kinds of process do the writing:</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>Writer</th><th>When</th><th>Why</th></tr></thead>
@@ -117,11 +135,29 @@
       </tbody>
     </table>
   </div>
-  <p>PostgreSQL's <b>clock sweep</b> works like this. Each access to a page adds 1 to its usage count, up to 5. When a frame is needed, a hand moves round the frames in a circle. At each one that isn't pinned, it looks at the count. If the count is above zero it subtracts 1 and moves on. If the count is zero, that frame is the victim. A page used once is evicted on the hand's next visit, and a page used constantly needs five full sweeps without a single access.</p>
-  <p>A large sequential scan is the standard test of a policy. It touches a great many pages once each, and they are precisely the pages that should not displace the working set. PostgreSQL has a second defence as well: a scan of a table larger than a quarter of <code>shared_buffers</code> uses a small private ring of buffers, 256 kB, and recycles them, so it passes through the pool without disturbing it. VACUUM and bulk loads do the same.</p>
+  <h3>How the clock sweep works</h3>
+  <p>Each access to a page adds 1 to its usage count, up to 5. When a frame is needed, a hand moves round the frames in a circle:</p>
+  <ol>
+    <li>It skips any frame that is pinned.</li>
+    <li>At an unpinned frame, it looks at the usage count.</li>
+    <li>If the count is above zero, it subtracts 1 and moves on.</li>
+    <li>If the count is zero, that frame is the victim.</li>
+  </ol>
+  <p>So a page used once is evicted on the hand's next visit. A page used constantly would need five full sweeps without a single access before it went.</p>
+  <h3>The large-scan test</h3>
+  <p>A large sequential scan is the standard test of a policy. It touches a great many pages once each, and they are precisely the pages that should not displace the <b>working set</b> (the pages the workload uses again and again).</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">PostgreSQL's second defence: a scan ring</div>
+    <p class="mb0">A scan of a table larger than a quarter of <code>shared_buffers</code> uses a small private ring of buffers, 256 kB, and recycles them. It passes through the pool without disturbing it. VACUUM and bulk loads do the same.</p>
+  </div></div>
 
   <h2>Try it: a buffer pool under two workloads</h2>
-  <p>Four hot pages, 1 to 4, are read over and over, and page 2 is also written. Then a scan reads pages 20 to 31 once each, with a few reads of the hot pages mixed in near its start. Then the hot pages are read again. Step through it under each policy.</p>
+  <p>The simulator replays one short workload against a small pool, so you can watch each policy choose its victims. The default workload has three phases:</p>
+  <ol>
+    <li>Four hot pages, 1 to 4, are read over and over, and page 2 is also written.</li>
+    <li>A scan reads pages 20 to 31 once each, with a few reads of the hot pages mixed in near its start.</li>
+    <li>The hot pages are read again.</li>
+  </ol>
+  <p>Step through it under each policy.</p>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Buffer-pool simulator</span><span class="p-tag">Interactive</span></div>
@@ -142,11 +178,26 @@
     <div class="panel-foot">In the strip of accesses, an underlined number is a write. Under each page in a frame is what the policy looks at: when it was loaded (FIFO), when it was last used (LRU), or its usage count (clock sweep), and the ▲ is the clock hand. No scan ring is used here, so the scan goes through the pool like any other read.</div>
   </div>
 
-  <p>Things to notice. With 8 frames, FIFO evicts the hot pages as soon as their turn comes, however often they are used. It ends with 24 hits out of 46, evicts a hot page six times, and makes a query stop to write page 2 while it is dirty. LRU does better, 28 hits, because the hot pages that were read during the scan had been used recently. Once the scan runs for six pages without touching them, LRU gives up pages 3 and 4 as well.</p>
-  <p>Clock sweep ends with 30 hits and loses no hot page. Their usage counts stood at 5 when the scan began, the scan's pages came in with 1, and the hand took the scan's own pages every time. With 16 frames there is room for everything, nothing is evicted, and all three policies give the same 30 hits. The random workload shows the limit of any policy: with no pattern to exploit, the three finish within a hit or two of each other, and only a larger pool helps.</p>
+  <p><b>Things to notice</b> with 8 frames and the hot-pages workload:</p>
+  <div class="table-wrap">
+    <table class="t cmp">
+      <thead><tr><th>Policy</th><th>Hits of 46</th><th>What happened</th></tr></thead>
+      <tbody>
+        <tr><td>FIFO</td><td><span class="cx bad">24</span></td><td>Evicts the hot pages as soon as their turn comes, however often they are used. It evicts a hot page six times, and makes a query stop to write page 2 while it is dirty.</td></tr>
+        <tr><td>LRU</td><td><span class="cx mid">28</span></td><td>Does better, because the hot pages read during the scan had been used recently. But once the scan runs for six pages without touching them, LRU gives up pages 3 and 4 as well.</td></tr>
+        <tr><td>Clock sweep</td><td><span class="cx good">30</span></td><td>Loses no hot page. Their usage counts stood at 5 when the scan began, the scan's pages came in with 1, and the hand took the scan's own pages every time.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Then change the settings:</p>
+  <ul>
+    <li><b>16 frames:</b> there is room for everything. Nothing is evicted, and all three policies give the same 30 hits.</li>
+    <li><b>The random workload:</b> this shows the limit of any policy. With no pattern to exploit, the three finish within a hit or two of each other, and only a larger pool helps.</li>
+  </ul>
 
   <h2>shared_buffers and the OS cache</h2>
-  <p>PostgreSQL reads and writes its files through the operating system, which has a cache of its own (<a href="p3-disks-and-files.html">P3</a>). A page evicted from the buffer pool is very often still in the OS page cache, and a "read" of it costs a system call and a copy, a few microseconds, and no disk access. This shapes the advice on sizing:</p>
+  <p>PostgreSQL reads and writes its files through the operating system, which has a cache of its own (<a href="p3-disks-and-files.html">P3</a>). So there are two layers of cache, not one.</p>
+  <p>A page evicted from the buffer pool is very often still in the OS page cache. A "read" of it then costs a system call and a copy, a few microseconds, and no disk access. This shapes the advice on sizing:</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>Setting</th><th>Usual value</th><th>Reasoning</th></tr></thead>
@@ -171,11 +222,17 @@
 <span class="c">-- How often a page was found in the pool</span>
 <span class="k">SELECT</span> <span class="f">round</span>(<span class="m">100.0</span> * blks_hit / <span class="f">nullif</span>(blks_hit + blks_read, <span class="m">0</span>), <span class="m">2</span>) <span class="k">AS</span> hit_pct
 <span class="k">FROM</span> pg_stat_database <span class="k">WHERE</span> datname = <span class="f">current_database</span>();        <span class="c">-- 99.31</span></pre>
-  <p>A transactional workload should show a hit rate in the high nineties. Two cautions apply. A "read" in these statistics means "not in shared_buffers", and the page may well have come from the OS cache without touching the disk. And an average of 99% can hide one query that misses on every page. <code>EXPLAIN (ANALYZE, BUFFERS)</code> gives the figures for a single query (<a href="17-explain.html">Chapter 17</a>).</p>
+  <p>A transactional workload should show a hit rate in the high nineties.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Two cautions when reading the hit rate</div>
+    <ul class="mb0">
+      <li><b>A "read" isn't a disk read.</b> In these statistics it means "not in <code>shared_buffers</code>", and the page may well have come from the OS cache without touching the disk.</li>
+      <li><b>An average hides outliers.</b> A hit rate of 99% can hide one query that misses on every page. <code>EXPLAIN (ANALYZE, BUFFERS)</code> gives the figures for a single query (<a href="17-explain.html">Chapter 17</a>).</li>
+    </ul>
+  </div></div>
 
   <div class="callout usecase">
     <div class="ico">🥶</div>
-    <div class="body"><div class="title">The server that was slow for an hour after every restart</div><p>A buffer pool holds nothing when the server starts. On a small database nobody notices. On a server with a hundred gigabytes of pool, it meant that after any restart, whether for an upgrade, a crash or a failover to a replica, every query missed. The database ran at disk speed until ordinary traffic had happened to pull the working set back into memory. That could take an hour or more, during which a system that normally answered in a millisecond answered in tens, and connections piled up behind it. Operators of large MySQL installations at companies such as Facebook found that the warm-up was often the longest part of a maintenance window, and that a replica promoted after a failure was least able to cope at the moment it was needed. The fix they built, which MySQL adopted in version 5.6 in 2013, is simple. At shutdown, and periodically while running, the server writes out the list of which pages are in the pool. This is only the identifiers, a few megabytes. At start-up a background thread reads that list and loads those pages, in an order that suits the disk. PostgreSQL gained the same thing in version 11 as <code>pg_prewarm</code>'s autoprewarm worker. A cache is part of a system's capacity, and a restart or failover plan that assumes a warm cache will fall short until the cache has been rebuilt.</p></div>
+    <div class="body"><div class="title">The server that was slow for an hour after every restart</div><p>A buffer pool holds nothing when the server starts. On a small database nobody notices. On a server with a hundred gigabytes of pool, it meant that after any restart, whether for an upgrade, a crash or a failover to a replica, every query missed.</p><p>The database ran at disk speed until ordinary traffic had happened to pull the working set back into memory. That could take an hour or more. During that time a system that normally answered in a millisecond answered in tens, and connections piled up behind it.</p><p>Operators of large MySQL installations at companies such as Facebook found two things:</p><ul><li>the warm-up was often the longest part of a maintenance window;</li><li>a replica promoted after a failure was least able to cope at the moment it was needed.</li></ul><p>The fix they built, which MySQL adopted in version 5.6 in 2013, is simple. At shutdown, and periodically while running, the server writes out the list of which pages are in the pool. This is only the identifiers, a few megabytes. At start-up a background thread reads that list and loads those pages, in an order that suits the disk. PostgreSQL gained the same thing in version 11 as <code>pg_prewarm</code>'s autoprewarm worker.</p><p>The lesson: a cache is part of a system's capacity. A restart or failover plan that assumes a warm cache will fall short until the cache has been rebuilt.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -190,9 +247,9 @@
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> What is a buffer pool, and why does a database have its own when the operating system already caches files?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>The buffer pool is the database's in-memory cache of disk pages: a fixed array of page-sized frames, a hash table from page identity to frame, and per-frame metadata. All reads and writes of table and index data go through it. A database keeps its own cache, instead of relying on the OS page cache, because it needs control the OS can't give. It must enforce write ordering: a dirty page may not reach disk before the WAL records describing its changes, which requires knowing exactly when each page is written. It needs pinning, so that a page stays put while a query is reading it, and its own locks on page contents. It knows things about access patterns that the OS doesn't, such as that a sequential scan's pages shouldn't displace the working set. And a hit in its own pool avoids a system call and a copy. Some systems, like InnoDB, go further and bypass the OS cache with direct I/O; PostgreSQL uses both layers, which is why its buffer pool is typically sized at about a quarter of memory.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>The buffer pool is the database's in-memory cache of disk pages: a fixed array of page-sized frames, a hash table from page identity to frame, and per-frame metadata. All reads and writes of table and index data go through it.</p><p>A database keeps its own cache, instead of relying on the OS page cache, because it needs control the OS can't give:</p><ul><li><b>Write ordering.</b> A dirty page may not reach disk before the WAL records describing its changes, which requires knowing exactly when each page is written.</li><li><b>Pinning and locks.</b> A page must stay put while a query is reading it, and the database needs its own locks on page contents.</li><li><b>Knowledge of access patterns.</b> It knows things the OS doesn't, such as that a sequential scan's pages shouldn't displace the working set.</li><li><b>Cheaper hits.</b> A hit in its own pool avoids a system call and a copy.</li></ul><p>Some systems, like InnoDB, go further and bypass the OS cache with direct I/O. PostgreSQL uses both layers, which is why its buffer pool is typically sized at about a quarter of memory.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Why don't databases use a plain LRU list for eviction, and what do they use instead?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Two reasons. First, cost and contention: strict LRU means every page access, even a read, moves that page to the head of a shared list, which requires an exclusive lock on the list. With hundreds of concurrent queries touching thousands of pages a second each, that lock becomes the bottleneck. Second, behaviour: LRU looks only at recency, so a single large table scan, or a backup, touches every page once and makes them all "most recently used", flushing the real working set from memory; afterwards the workload runs from disk until it has warmed up again. So databases approximate LRU with something cheaper and frequency-aware. PostgreSQL uses a clock sweep: each access just increments a small usage counter capped at 5, with no list manipulation, and a hand sweeping the frames decrements counters and evicts the first unpinned frame at zero, so frequently used pages survive several sweeps while a page touched once goes quickly; large scans additionally use a small ring of buffers so that they bypass the main pool. InnoDB keeps an LRU list but inserts newly read pages at a midpoint, into an "old" sublist, and promotes a page to the "young" part only if it is accessed again after a delay, which stops scans and read-ahead from polluting the hot part. Research policies such as LRU-K, 2Q and ARC address the same two problems.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Two reasons:</p><ul><li><b>Cost and contention.</b> Strict LRU means every page access, even a read, moves that page to the head of a shared list, which requires an exclusive lock on the list. With hundreds of concurrent queries touching thousands of pages a second each, that lock becomes the bottleneck.</li><li><b>Behaviour.</b> LRU looks only at recency. A single large table scan, or a backup, touches every page once and makes them all "most recently used", flushing the real working set from memory. Afterwards the workload runs from disk until it has warmed up again.</li></ul><p>So databases approximate LRU with something cheaper and frequency-aware. PostgreSQL uses a clock sweep. Each access just increments a small usage counter capped at 5, with no list manipulation. A hand sweeping the frames decrements counters and evicts the first unpinned frame at zero, so frequently used pages survive several sweeps while a page touched once goes quickly. Large scans also use a small ring of buffers so that they bypass the main pool.</p><p>InnoDB keeps an LRU list but inserts newly read pages at a midpoint, into an "old" sublist. It promotes a page to the "young" part only if it is accessed again after a delay, which stops scans and read-ahead from polluting the hot part. Research policies such as LRU-K, 2Q and ARC address the same two problems.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->

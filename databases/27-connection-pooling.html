@@ -33,7 +33,7 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 27</span><span class="pill">Advanced</span><span class="pill">⏱ 40 min</span></div>
     <h1>Connection <span class="grad">Pooling</span></h1>
-    <p class="lead">A PostgreSQL server has sixteen processor cores, and an application wants to open a thousand connections to it. The instinct is to let it, since more connections ought to mean more work done at once. They mean less. Each connection is a whole operating-system process, and a server running a thousand of them on sixteen cores spends its time switching between them and contending for locks, and gets less done than it would with fifty.</p>
+    <p class="lead">A PostgreSQL server has sixteen processor cores, and an application wants to open a thousand connections to it. More connections ought to mean more work done at once, but they mean less. Each connection is a whole operating-system process. A thousand of them on sixteen cores spend their time switching and contending for locks, and get less done than fifty would.</p>
     <p class="lead">A connection pool keeps a small number of connections open and shares them among many callers. This chapter covers what a connection costs, the two places a pool can live, what a pooler can and can't share, and how to choose its size.</p>
     <ul class="objectives">
       <li><span>Explain what a database connection costs to open and to keep</span></li>
@@ -57,7 +57,7 @@
   </div>
 
   <h2>The cost of a connection</h2>
-  <p>PostgreSQL serves each connection with its own operating-system process, started when the client connects and ended when it leaves. That design is simple and robust, and it makes a connection a heavy thing.</p>
+  <p>PostgreSQL serves each connection with its own operating-system process, started when the client connects and ended when it leaves. That design is simple and robust, and it makes a connection a heavy thing. It costs something in four ways:</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>Cost</th><th>When</th><th>How much</th></tr></thead>
@@ -77,7 +77,12 @@
 <span class="c">--  idle in transaction |   3      open, doing nothing, and holding locks and a snapshot</span>
 
 FATAL:  <span class="k">sorry, too many clients already</span>           <span class="c">-- what the next client gets when the limit is reached</span></pre>
-  <p>An application that opens a connection for each request pays the opening cost every time, which for a query of one millisecond is most of the request. An application that keeps a connection for each of its threads holds hundreds open, nearly all of them idle. The numbers above are typical: 424 connections, of which 9 are working.</p>
+  <p>Applications without a pool usually fall into one of two traps:</p>
+  <ul>
+    <li><b>A connection for each request.</b> The application pays the opening cost every time, which for a query of one millisecond is most of the request.</li>
+    <li><b>A connection for each thread.</b> The application holds hundreds open, nearly all of them idle.</li>
+  </ul>
+  <p>The numbers in the query above are typical of the second trap: 424 connections, of which 9 are working.</p>
 
   <h2>Application pools</h2>
   <p>A <b>connection pool</b> is a small set of connections, opened once and kept. Code that needs the database borrows one, uses it for a transaction, and returns it. If all are in use, the borrower waits briefly for one to come back.</p>
@@ -94,10 +99,19 @@ pool = <span class="f">ConnectionPool</span>(
     <span class="k">with</span> pool.<span class="f">connection</span>() <span class="k">as</span> conn:             <span class="c"># borrowed here …</span>
         <span class="k">return</span> conn.<span class="f">execute</span>(<span class="s">"SELECT * FROM orders WHERE order_id = %s"</span>, (order_id,)).<span class="f">fetchone</span>()
                                                 <span class="c"># … committed and returned here</span></pre>
-  <p>A pool inside the application is the first thing to have, and for one or two application servers it is all that is needed. It stops being enough as the number of servers grows, because each process has a pool of its own and none of them knows about the others. Fifty containers with a pool of twenty each can open a thousand connections, and when an autoscaler doubles the containers during a traffic spike, the database is asked for two thousand at the moment it is busiest.</p>
+  <p>A pool inside the application is the first thing to have, and for one or two application servers it is all that is needed.</p>
+  <p>It stops being enough as the number of servers grows, because each process has a pool of its own and none of them knows about the others. Fifty containers with a pool of twenty each can open a thousand connections. When an autoscaler doubles the containers during a traffic spike, the database is asked for two thousand at the moment it is busiest.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The limits multiply</div>
+    <p class="mb0">The real ceiling is pool size × processes × servers, not the pool size you configured. It grows every time the application scales out.</p>
+  </div></div>
 
   <h2>PgBouncer: session vs transaction</h2>
-  <p>The answer is a second pool, outside the application and shared by all of it. <b>PgBouncer</b> is a small proxy that speaks PostgreSQL's protocol. Thousands of clients connect to it, which is cheap, since for PgBouncer a client is a few kilobytes of memory. It holds a few dozen real connections to the database and hands them out. The question is for how long a client keeps one.</p>
+  <p>The answer is a second pool, outside the application and shared by all of it. <b>PgBouncer</b> is a small proxy (a program that sits between the clients and the database) that speaks PostgreSQL's protocol.</p>
+  <ul>
+    <li>Thousands of clients connect to it, which is cheap: for PgBouncer a client is a few kilobytes of memory.</li>
+    <li>It holds a few dozen real connections to the database and hands them out.</li>
+  </ul>
+  <p>The question is for how long a client keeps one. The answer is called the <b>pool mode</b>, and the diagram shows the most useful one, transaction pooling.</p>
   <figure class="seq" data-actors="Client A|Client B|PgBouncer|PostgreSQL: one connection">
     <ol>
       <li data-m="0>2">BEGIN</li>
@@ -121,7 +135,7 @@ pool = <span class="f">ConnectionPool</span>(
       </tbody>
     </table>
   </div>
-  <p>Transaction mode is the one worth having, and the last column is its price. Consecutive transactions from one client may run on different server connections, so state that belongs to a <i>session</i> can't be relied on:</p>
+  <p>Transaction mode is the one worth having, and the last column is its price. Consecutive transactions from one client may run on different server connections. So any state that belongs to a <i>session</i> (settings, prepared statements, locks and anything else tied to one connection) can't be relied on:</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th>Feature</th><th>Under transaction pooling</th><th>Do this instead</th></tr></thead>
@@ -135,14 +149,23 @@ pool = <span class="f">ConnectionPool</span>(
   </div>
 
   <h2>Pool sizing</h2>
-  <p>How many real connections should the pool hold? Far fewer than most people guess. A query makes progress only while it has a core, or is waiting for a disk. Connections beyond what the cores and disks can serve add no throughput. They add processes for the scheduler to rotate through, more parties contending for every lock inside the database, and more memory. A widely used starting point, from PostgreSQL's own documentation and the HikariCP project, is:</p>
+  <p>How many real connections should the pool hold? Far fewer than most people guess. A query makes progress only while it has a core, or is waiting for a disk. Connections beyond what the cores and disks can serve add no throughput. Instead they add:</p>
+  <ul>
+    <li>more processes for the scheduler to rotate through;</li>
+    <li>more parties contending for every lock inside the database;</li>
+    <li>more memory.</li>
+  </ul>
+  <p>A widely used starting point, from PostgreSQL's own documentation and the HikariCP project, is:</p>
 <pre class="code">connections  ≈  (cores × <span class="m">2</span>)  +  number of independent disks
 
 <span class="c"># 16 cores on SSD storage  →  about 33 connections, for the whole database, from all clients together</span></pre>
-  <p>The factor of two allows for the time a query spends waiting for I/O, during which another can use its core. What the formula implies matters more than its exact value: the right number is tens, on a machine that will happily accept thousands.</p>
+  <p>The factor of two allows for the time a query spends waiting for I/O, during which another query can use its core.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: tens, not thousands</div>
+    <p class="mb0">What the formula implies matters more than its exact value. The right number is tens of connections, on a machine that will happily accept thousands.</p>
+  </div></div>
 
   <h2>Try it: the same server, five pool sizes</h2>
-  <p>A database server with 8 cores. Each query needs 4 ms of processor time and 4 ms of waiting for I/O, so the machine can do 2,000 queries a second at its best. Choose how many connections the pool allows and how much load arrives.</p>
+  <p>The simulator models a database server with 8 cores. Each query needs 4 ms of processor time and 4 ms of waiting for I/O, so the machine can do 2,000 queries a second at its best. Choose how many connections the pool allows and how much load arrives.</p>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Throughput against pool size</span><span class="p-tag">Interactive</span></div>
@@ -159,18 +182,50 @@ pool = <span class="f">ConnectionPool</span>(
     <div class="panel-foot">The model: up to 16 queries can make progress at once, two for each core. With more than that active, each takes proportionally longer, and every extra active connection adds 0.4% of overhead through context switches and contention. When demand is within what the server can do, only as many connections are active as the work needs, whatever the limit.</div>
   </div>
 
-  <p>Things to notice. In a quiet hour the pool size hardly matters: 500 queries a second keep four connections busy, and a limit of a thousand is as good as a limit of sixteen. The sizes differ under load. At 3,000 a second, more than the machine can do, a pool of 16 keeps the database at its peak of 2,000 and makes the excess wait in the pool. A pool of 256 lets all 256 run at once, and the database manages 1,020, about half.</p>
-  <p>With no pool and a thousand connections it manages 405, a fifth of what it could do, during the spike when it is needed most. Each query also spends longer inside the database, 2.5 seconds against 8 ms, so locks are held longer and everything behind them is slower as well. A pool of 4 errs the other way: the machine is never stressed and is limited to 500 a second with cores sitting idle. The pool should be sized to the machine, and when more work arrives than the machine can do, the excess should wait in front of the database.</p>
+  <p>Things to notice:</p>
+  <ul>
+    <li><b>In a quiet hour the pool size hardly matters.</b> 500 queries a second keep four connections busy, and a limit of a thousand is as good as a limit of sixteen.</li>
+    <li><b>Under load the sizes differ.</b> At 3,000 queries a second, more than the machine can do, the results are:</li>
+  </ul>
+  <div class="table-wrap">
+    <table class="t cmp">
+      <thead><tr><th>Pool size</th><th>Throughput at 3,000/s</th><th>What happens</th></tr></thead>
+      <tbody>
+        <tr><td>16</td><td class="best"><span class="cx good">2,000 a second</span></td><td>The database runs at its peak, and the excess waits in the pool</td></tr>
+        <tr><td>256</td><td><span class="cx mid">1,020 a second</span></td><td>All 256 run at once, and the database manages about half its peak</td></tr>
+        <tr><td>No pool</td><td><span class="cx bad">405 a second</span></td><td>A thousand connections manage a fifth of what the machine could do, during the spike when it is needed most</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Without a pool, each query also spends longer inside the database: 2.5 seconds against 8 ms. Locks are held longer, so everything behind them is slower as well.</p>
+  <p>A pool of 4 errs the other way. The machine is never stressed, and it is limited to 500 queries a second with cores sitting idle.</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The rule: size the pool to the machine</div>
+    <p class="mb0">Size the pool to the database server, not to the load. When more work arrives than the machine can do, the excess should wait in front of the database, not inside it.</p>
+  </div></div>
 
   <div class="callout usecase">
     <div class="ico">🎱</div>
-    <div class="body"><div class="title">The demonstration that made smaller pools respectable</div><p>The advice in this chapter runs against intuition, and for a long time it was ignored. What changed many minds was a recorded demonstration by Oracle's Real-World Performance group, which the authors of HikariCP, a widely used Java connection pool, wrote up and put at the centre of their guidance on pool sizing. The test had a web application simulating 9,600 concurrent users against a single database server. With the connection pool set to 2,048, which the application's developers had considered generous, requests waited about 33 ms in the pool's queue and then took about 77 ms in the database. The database's own wait statistics were dominated by contention for internal locks and for processor time. The presenters changed nothing except the pool size. At 1,024 connections the figures barely moved. At 96 connections, on the same hardware with the same load, the queue wait fell to about 1 ms and the time in the database to about 2 ms. Response time had improved by a factor of around fifty, and throughput had risen, by removing nineteen out of every twenty connections. The requests were still queuing. They now queued in the pool, where waiting uses no resources, and no longer inside the database, where 2,048 processes had been competing for a few dozen cores. The HikariCP authors' summary was that most people want a small pool, saturated with threads waiting for connections.</p></div>
+    <div class="body"><div class="title">The demonstration that made smaller pools respectable</div><p>The advice in this chapter runs against intuition, and for a long time it was ignored. What changed many minds was a recorded demonstration by Oracle's Real-World Performance group. The authors of HikariCP, a widely used Java connection pool, wrote it up and put it at the centre of their guidance on pool sizing.</p>
+<p>The test had a web application simulating 9,600 concurrent users against a single database server. The presenters changed nothing except the pool size:</p>
+<div class="table-wrap">
+  <table class="t cmp">
+    <thead><tr><th>Pool size</th><th>Wait in the pool</th><th>Time in the database</th></tr></thead>
+    <tbody>
+      <tr><td>2,048</td><td>about 33 ms</td><td>about 77 ms</td></tr>
+      <tr><td>1,024</td><td colspan="2">The figures barely moved</td></tr>
+      <tr><td>96</td><td class="best">about 1 ms</td><td class="best">about 2 ms</td></tr>
+    </tbody>
+  </table>
+</div>
+<p>The application's developers had considered 2,048 generous. At that size the database's own wait statistics were dominated by contention for internal locks and for processor time.</p>
+<p>At 96 connections, on the same hardware with the same load, response time improved by a factor of around fifty, and throughput rose. All it took was removing nineteen out of every twenty connections.</p>
+<p>The requests were still queuing. They now queued in the pool, where waiting uses no resources, and no longer inside the database, where 2,048 processes had been competing for a few dozen cores. The HikariCP authors' summary was that most people want a small pool, saturated with threads waiting for connections.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
     <ul class="mb0">
       <li><b>Raising <code>max_connections</code> to cure "too many clients".</b> It moves the queue into the database, where it does the most harm.</li>
-      <li><b>Adding up nothing.</b> Pool size × processes × servers is the real number, and it changes whenever the application scales.</li>
+      <li><b>Not doing the multiplication.</b> Pool size × processes × servers is the real number, and it changes whenever the application scales.</li>
       <li><b>Transaction pooling with session state.</b> A <code>SET</code> on one transaction's connection turns up in a stranger's.</li>
       <li><b>Holding a pooled connection across slow work:</b> an HTTP call, a sleep, a user's think time. The pool empties while the database is idle.</li>
       <li><b>No checkout timeout.</b> When the pool is exhausted, callers wait for ever, where a clear error would have shed load.</li>
@@ -179,9 +234,19 @@ pool = <span class="f">ConnectionPool</span>(
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> Why use a connection pool, and where does it go?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Because database connections are expensive and should be reused. Opening one costs a TCP and TLS handshake, authentication and, in PostgreSQL, a new server process; keeping one costs several megabytes and adds to contention when it is active. Without a pool, an application either pays that setup on every request or holds one connection per thread, most of them idle. A pool keeps a bounded set of connections open; code borrows one for the duration of a transaction and returns it, and callers wait when all are busy. It gives three things: no per-request setup cost, a hard cap on the load placed on the database, and a queue in a cheap place. There are two layers. An in-process pool in each application instance handles reuse. But each instance has its own, so with many instances the total can exceed what the database should take; then you add an external pooler such as PgBouncer between the applications and the database, which multiplexes thousands of client connections onto a few tens of server connections, usually in transaction mode.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Because database connections are expensive and should be reused. Opening one costs a TCP and TLS handshake, authentication and, in PostgreSQL, a new server process. Keeping one costs several megabytes, and it adds to contention when it is active. Without a pool, an application either pays that setup on every request or holds one connection per thread, most of them idle.</p>
+<p>A pool keeps a bounded set of connections open. Code borrows one for the duration of a transaction and returns it, and callers wait when all are busy. It gives three things: no per-request setup cost, a hard cap on the load placed on the database, and a queue in a cheap place.</p>
+<p>There are two layers. An in-process pool in each application instance handles reuse. But each instance has its own, so with many instances the total can exceed what the database should take. Then you add an external pooler such as PgBouncer between the applications and the database. It multiplexes thousands of client connections onto a few tens of server connections, usually in transaction mode.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Your service gets "too many clients already" from PostgreSQL during traffic peaks. What do you do?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>First, I wouldn't raise max_connections as the fix; that lets more backends compete for the same cores and usually lowers throughput. I'd find out where the connections come from: group pg_stat_activity by application, user and state. Typically most are idle: many application instances each holding a pool, with the total, instances times processes times pool size, growing as the autoscaler adds instances during the peak. So the first fix is arithmetic: decide the number of server connections the database should run, roughly twice its cores, and make the sum of all pools fit under it. With more than a handful of instances that can't be done with in-process pools alone, so I'd put PgBouncer in transaction mode in front, with a default pool size near that target, and let the applications connect to it freely. I'd check the application for things that break under transaction pooling, session-level SETs, session advisory locks, LISTEN, and for anything that holds a connection for a long time: transactions left open across external calls, which show as "idle in transaction", and long-running queries. I'd set a checkout timeout so that when the pool is exhausted, requests fail fast with a clear error and the service sheds load instead of hanging. Then I'd watch pool wait time and active server connections: if requests queue in the pool while the database has idle capacity, the pool is too small; if the database is saturated, the answer is query tuning or more capacity, not more connections.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>First, I wouldn't raise max_connections as the fix. That lets more backends compete for the same cores and usually lowers throughput.</p>
+<p>I'd find out where the connections come from by grouping pg_stat_activity by application, user and state. Typically most are idle: many application instances each holding a pool, with the total (instances times processes times pool size) growing as the autoscaler adds instances during the peak.</p>
+<p>So the first fix is arithmetic. Decide the number of server connections the database should run, roughly twice its cores, and make the sum of all pools fit under it. With more than a handful of instances that can't be done with in-process pools alone. So I'd put PgBouncer in transaction mode in front, with a default pool size near that target, and let the applications connect to it freely.</p>
+<p>I'd check the application for two things:</p>
+<ul>
+  <li>features that break under transaction pooling: session-level SETs, session advisory locks, LISTEN;</li>
+  <li>anything that holds a connection for a long time: transactions left open across external calls, which show as "idle in transaction", and long-running queries.</li>
+</ul>
+<p>I'd set a checkout timeout, so that when the pool is exhausted, requests fail fast with a clear error and the service sheds load instead of hanging. Then I'd watch pool wait time and active server connections. If requests queue in the pool while the database has idle capacity, the pool is too small. If the database is saturated, the answer is query tuning or more capacity, not more connections.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->

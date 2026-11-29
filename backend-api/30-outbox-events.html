@@ -20,8 +20,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 30</span><span class="pill">Advanced</span><span class="pill">⏱ 45 min</span></div>
     <h1>The Outbox Pattern &amp; Reliable <span class="grad">Events</span></h1>
-    <p class="lead">When an order is placed, other parts of the system need to know: the warehouse must ship it, the email service must confirm it, analytics must count it. The natural design is to save the order and then publish an "order placed" event to a message broker. That is two writes to two systems, and no transaction spans both. A crash between them, or a rollback after the publish, and the database and the events disagree for good: an order that never ships, or a shipment for an order that does not exist.</p>
-    <p class="lead">This chapter explains the dual-write problem and its standard solution, the transactional outbox, together with relaying, idempotent consumers and change data capture. The lab runs 500 orders through four designs with crashes injected at the dangerous moments, and counts what went wrong.</p>
+    <p class="lead">When an order is placed, other parts of the system need to know. The natural design saves the order, then publishes an "order placed" event to a message broker. That is two writes to two systems, and one crash can make them disagree for good.</p>
+    <p class="lead">This chapter explains this dual-write problem and its standard solution, the transactional outbox, together with relaying, idempotent consumers and change data capture.</p>
     <ul class="objectives">
       <li><span>Explain why writing to a database and a broker cannot be atomic</span></li>
       <li><span>Implement a transactional outbox</span></li>
@@ -41,11 +41,33 @@
     </div>
   </div>
 
+  <div class="callout house">
+    <div class="ico">🧪</div>
+    <div class="body"><div class="title">The experiment behind this chapter</div>
+      <p>The lab runs orders through four designs, with crashes injected at the dangerous moments, and counts what went wrong:</p>
+      <ul class="mb0">
+        <li><b>The workload:</b> 500 orders, each of which should lead to exactly one shipment.</li>
+        <li><b>The faults:</b> crashes after a commit, late rollbacks, and relay crashes.</li>
+        <li><b>What is compared:</b> commit then publish, publish then commit, a transactional outbox, and an outbox with an idempotent consumer.</li>
+      </ul>
+    </div>
+  </div>
+
   <h2>The dual-write problem</h2>
-  <p>A database transaction makes its own writes atomic; it cannot include a write to Kafka, RabbitMQ, SQS, another service or an email provider. So any code that writes to the database and to a broker has a gap, and each order of operations fails in its own way. <b>Commit, then publish</b>: if the process dies, is redeployed, or the broker is down after the commit, the event is lost and nothing downstream ever hears about the order. <b>Publish, then commit</b>: if anything later in the transaction fails, the event describes something that never happened. Distributed transactions (two-phase commit) exist, but most brokers and cloud services do not support them, and they couple every system's availability together. The lab shows both failure modes.</p>
+  <p>A dual write is code that writes to two systems, such as a database and a message broker, as part of one operation. A database transaction makes its own writes atomic, but it cannot include a write to Kafka, RabbitMQ, SQS, another service or an email provider.</p>
+  <p>So any code that writes to the database and to a broker has a gap. Each order of operations fails in its own way:</p>
+  <ul>
+    <li><b>Commit, then publish:</b> if the process dies, is redeployed, or the broker is down after the commit, the event is lost. Nothing downstream ever hears about the order, and it never ships.</li>
+    <li><b>Publish, then commit:</b> if anything later in the transaction fails, the event describes something that never happened, and the warehouse ships an order that does not exist.</li>
+  </ul>
+  <p>Distributed transactions (two-phase commit) exist, but most brokers and cloud services do not support them, and they couple every system's availability together. The lab shows both failure modes.</p>
 
   <h2>Transactional outbox</h2>
-  <p>The fix is to stop writing to two systems in the request. Write the event as a row in an <b>outbox</b> table, in the <i>same</i> database transaction as the business change. Either both commit or neither does: no lost events, no phantom events. A separate process, the <b>relay</b>, then reads the outbox and publishes to the broker.</p>
+  <p>The fix is to stop writing to two systems in the request:</p>
+  <ol>
+    <li>Write the event as a row in an <b>outbox</b> table, in the <i>same</i> database transaction as the business change. Either both commit or neither does: no lost events, no phantom events.</li>
+    <li>A separate process, the <b>relay</b>, then reads the outbox and publishes to the broker.</li>
+  </ol>
 <pre class="code"><span class="k">def</span> <span class="f">place_order</span>(session, order_in) -&gt; Order:
     <span class="k">with</span> session.<span class="f">begin</span>():                                    <span class="c"># one transaction</span>
         order = Order(id=new_id(<span class="s">"ord"</span>), total_cents=order_in.total_cents, ...)
@@ -55,10 +77,26 @@
     <span class="k">return</span> order                                                   <span class="c"># no broker call here at all</span></pre>
 
   <h2>Relaying the outbox</h2>
-  <p>The relay polls for unsent rows in order, publishes each, then marks it sent (or deletes it). It can crash between publishing and marking, so after a restart it publishes that row again: the outbox gives <b>at-least-once</b> delivery, never at-most-once. Details that matter: publish rows for the same aggregate (the same order) in commit order, so consumers do not see "shipped" before "placed"; in PostgreSQL, claim batches with <code>SELECT ... FOR UPDATE SKIP LOCKED</code> so several relay instances do not send the same rows; keep each event's ID stable so duplicates can be recognised; delete or archive sent rows so the table stays small; and alert when the oldest unsent row is too old, which means the relay or the broker is stuck.</p>
+  <p>The relay polls for unsent rows in order, publishes each, then marks it sent (or deletes it).</p>
+  <p>It can crash between publishing and marking, so after a restart it publishes that row again. The outbox therefore gives <b>at-least-once</b> delivery, never at-most-once.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: details that matter</div>
+    <ul class="mb0">
+      <li><b>Order:</b> publish rows for the same aggregate (the same order) in commit order, so consumers do not see "shipped" before "placed".</li>
+      <li><b>Locking:</b> in PostgreSQL, claim batches with <code>SELECT ... FOR UPDATE SKIP LOCKED</code>, so several relay instances do not send the same rows.</li>
+      <li><b>Stable IDs:</b> keep each event's ID stable, so duplicates can be recognised.</li>
+      <li><b>Clean-up:</b> delete or archive sent rows, so the table stays small.</li>
+      <li><b>Alerting:</b> alert when the oldest unsent row is too old, which means the relay or the broker is stuck.</li>
+    </ul>
+  </div></div>
 
   <h2>Simulator: 500 orders, four designs</h2>
-  <p>Orders are written to one SQLite database; events go to a second database standing in for the broker, so, as with a real broker, no transaction can span both. Across 500 orders, the process crashes right after committing 5% of the time, and 5% of orders fail late in their transaction (a stock check, say) and roll back. In the outbox designs, the relay also dies between publishing and marking a row 3% of the time. A consumer then ships an order for every event it receives.</p>
+  <p>Orders are written to one SQLite database. Events go to a second database standing in for the broker, so, as with a real broker, no transaction can span both. Across 500 orders, three faults are injected:</p>
+  <ul>
+    <li>The process crashes right after committing, 5% of the time.</li>
+    <li>5% of orders fail late in their transaction (a stock check, say) and roll back.</li>
+    <li>In the outbox designs, the relay dies between publishing and marking a row, 3% of the time.</li>
+  </ul>
+  <p>A consumer then ships an order for every event it receives.</p>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Do the orders and the events agree?</span><span class="p-tag">Measured</span></div>
@@ -81,10 +119,22 @@
   </ul>
 
   <h2>Idempotent consumers</h2>
-  <p>Because the relay, the broker and the consumer's own retries all deliver at least once, every consumer must cope with duplicates. Record each handled event ID in a table with a unique constraint, in the <b>same transaction</b> as the consumer's own changes (an "inbox"), and skip IDs already present; or make the operation naturally idempotent, such as "set order status to shipped" rather than "increment shipments". Together, an outbox on the producer and an inbox on the consumer give effectively-once processing over at-least-once delivery, the same combination as Chapter 20's jobs.</p>
+  <p>The relay, the broker and the consumer's own retries all deliver at least once, so every consumer must cope with duplicates. There are two ways:</p>
+  <ul>
+    <li><b>An inbox:</b> record each handled event ID in a table with a unique constraint, in the <b>same transaction</b> as the consumer's own changes, and skip IDs already present.</li>
+    <li><b>Naturally idempotent operations:</b> "set order status to shipped" rather than "increment shipments".</li>
+  </ul>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: outbox plus inbox</div>
+    <p class="mb0">Together, an outbox on the producer and an inbox on the consumer give effectively-once processing over at-least-once delivery. It is the same combination as the jobs in <a href="20-background-jobs.html">Chapter 20</a>.</p>
+  </div></div>
 
   <h2>Change data capture</h2>
-  <p>Instead of polling, a relay can read the database's own change log, PostgreSQL's write-ahead log or MySQL's binlog, and turn committed changes into events. This is <b>change data capture</b> (CDC), and Debezium is the best-known open-source implementation. Pointed at the outbox table, CDC gives low latency and no polling load while keeping the explicit, versioned event design of the outbox. Pointed at ordinary business tables, it streams every change without application code, but couples consumers to your internal schema, so most teams prefer CDC on an outbox.</p>
+  <p>Instead of polling, a relay can read the database's own change log (PostgreSQL's write-ahead log or MySQL's binlog) and turn committed changes into events. This is <b>change data capture</b> (CDC), and Debezium is the best-known open-source implementation. CDC can point at two kinds of table:</p>
+  <ul>
+    <li><b>The outbox table:</b> low latency and no polling load, while keeping the explicit, versioned event design of the outbox.</li>
+    <li><b>Ordinary business tables:</b> every change streams without application code, but consumers become coupled to your internal schema.</li>
+  </ul>
+  <p>That coupling is why most teams prefer CDC on an outbox. The table compares every design in this chapter:</p>
 
   <div class="table-wrap">
     <table class="t cmp">
@@ -112,7 +162,14 @@
 
   <div class="callout usecase">
     <div class="ico">📤</div>
-    <div class="body"><div class="title">Use case: Debezium's outbox event router</div><p>The outbox pattern became mainstream partly through tooling. In 2019 Gunnar Morling of Red Hat, then lead of the Debezium project, published "Reliable Microservices Data Exchange With the Outbox Pattern" on the Debezium blog. It laid out the problem this chapter measures, services that update their database and send messages to Kafka and end up inconsistent when one of the two fails, and showed the outbox as the answer: write events to an outbox table in the same transaction, and let Debezium read the committed inserts from the database's transaction log and route them to Kafka topics, with the outbox row's ID as the event ID and its aggregate ID as the message key, so all events for one order stay in order on one partition. Debezium shipped an "outbox event router" to do exactly that. The approach is now common across languages and stacks, and the pieces are the ones in this chapter: one local transaction, a relay reading only committed data, stable IDs, per-aggregate ordering, and consumers that tolerate repeats.</p></div>
+    <div class="body"><div class="title">Use case: Debezium's outbox event router</div><p>The outbox pattern became mainstream partly through tooling. In 2019 Gunnar Morling of Red Hat, then lead of the Debezium project, published "Reliable Microservices Data Exchange With the Outbox Pattern" on the Debezium blog.</p>
+      <p>It laid out the problem this chapter measures: services that update their database and send messages to Kafka end up inconsistent when one of the two fails. It showed the outbox as the answer:</p>
+      <ul>
+        <li>Write events to an outbox table in the same transaction.</li>
+        <li>Let Debezium read the committed inserts from the database's transaction log and route them to Kafka topics.</li>
+        <li>Use the outbox row's ID as the event ID and its aggregate ID as the message key, so all events for one order stay in order on one partition.</li>
+      </ul>
+      <p>Debezium shipped an "outbox event router" to do exactly that. The approach is now common across languages and stacks, and the pieces are the ones in this chapter: one local transaction, a relay reading only committed data, stable IDs, per-aggregate ordering, and consumers that tolerate repeats.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -128,9 +185,13 @@
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> What is the transactional outbox pattern and what problem does it solve?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>When a service changes its database and also needs to publish an event, those are two writes to two systems with no shared transaction, so one can succeed while the other fails: commit then crash, and the event is lost; publish then roll back, and the event describes something that never happened. The outbox pattern writes the event as a row in an outbox table inside the same database transaction as the change, so they commit or fail together. A separate relay reads committed outbox rows and publishes them to the broker, marking them sent. The relay can crash between publishing and marking, so delivery is at least once, and consumers must be idempotent, typically by recording processed event IDs.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>When a service changes its database and also needs to publish an event, those are two writes to two systems with no shared transaction. One can succeed while the other fails: commit then crash, and the event is lost; publish then roll back, and the event describes something that never happened.</p>
+      <p>The outbox pattern writes the event as a row in an outbox table inside the same database transaction as the change, so they commit or fail together. A separate relay reads committed outbox rows and publishes them to the broker, marking them sent.</p>
+      <p>The relay can crash between publishing and marking, so delivery is at least once, and consumers must be idempotent, typically by recording processed event IDs.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Orders, payments and shipping are separate services. Design how "order placed" leads to payment and shipping reliably.</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>The orders service writes the order and an <code>order.placed</code> outbox row in one transaction, and a relay, polling with SKIP LOCKED or Debezium CDC, publishes to a topic keyed by order ID so events for one order stay ordered. The payments service consumes it, records the event ID in an inbox table in the same transaction as creating the payment attempt, calls the provider with an idempotency key derived from the order, and writes <code>payment.succeeded</code> or <code>payment.failed</code> to its own outbox. Orders consumes those to update status, shipping consumes <code>payment.succeeded</code> the same way. Each step is local, idempotent and retried; failures become compensating events such as refunds or cancellations rather than distributed rollbacks (a saga). I would monitor outbox age and consumer lag per topic, dead-letter poison messages with alerts, and run a daily reconciliation that compares orders, payments and shipments.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>The orders service writes the order and an <code>order.placed</code> outbox row in one transaction, and a relay, polling with SKIP LOCKED or Debezium CDC, publishes to a topic keyed by order ID so events for one order stay ordered.</p>
+      <p>The payments service consumes it, records the event ID in an inbox table in the same transaction as creating the payment attempt, calls the provider with an idempotency key derived from the order, and writes <code>payment.succeeded</code> or <code>payment.failed</code> to its own outbox. Orders consumes those to update status, shipping consumes <code>payment.succeeded</code> the same way. Each step is local, idempotent and retried; failures become compensating events such as refunds or cancellations rather than distributed rollbacks (a saga).</p>
+      <p>I would monitor outbox age and consumer lag per topic, dead-letter poison messages with alerts, and run a daily reconciliation that compares orders, payments and shipments.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->

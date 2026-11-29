@@ -26,8 +26,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 23</span><span class="pill">Advanced</span><span class="pill">⏱ 45 min</span></div>
     <h1>Memory: <span class="grad">Activations, Checkpointing &amp; Accumulation</span></h1>
-    <p class="lead">“CUDA out of memory” is the error every deep-learning practitioner meets first and most often. Fixing it well needs a picture of what is actually on the GPU during a step, and which of those things grows with the model, which with the batch, and which with the optimiser. This chapter measures that picture phase by phase on an 87-million-parameter transformer, then measures the two standard ways out: <b>activation checkpointing</b>, which recomputes instead of storing, and <b>gradient accumulation</b>, which splits a batch into pieces.</p>
-    <p class="lead">At a batch of 8 sequences of 1,024 tokens in fp32, the saved activations were 4.7 GB of a 5.8 GB peak; weights, gradients and AdamW’s state together were 1.3 GB. Activations grew with the number of tokens and not with the square of the sequence length. Checkpointing every block cut the peak by 69% for 24% more time per step, and raised the largest batch that fits from 32 to at least 96. Accumulating 4 micro-batches of 8 reproduced the batch-32 gradient to within 1 part in 10 million and needed 64% less memory, but with BatchNorm the two were no longer the same, and forgetting to divide the loss made every gradient exactly 4 times too large.</p>
+    <p class="lead">“CUDA out of memory” is the error every deep-learning practitioner meets first and most often. Fixing it well needs a picture of what is actually on the GPU during a step: which parts grow with the model, which with the batch, and which with the optimiser.</p>
+    <p class="lead">This chapter measures that picture phase by phase on a transformer, then measures the two standard ways out: <b>activation checkpointing</b>, which recomputes instead of storing, and <b>gradient accumulation</b>, which splits a batch into pieces.</p>
     <ul class="objectives">
       <li><span>Account for every megabyte of a training step and know when each appears and goes</span></li>
       <li><span>Predict how activation memory scales with batch size and sequence length</span></li>
@@ -41,34 +41,66 @@
     <div class="ico">📚</div>
     <div class="body"><div class="title">What you need before this chapter</div>
       <ul class="mb0">
-        <li><b>Allocated vs reserved memory:</b> <a href="p7-the-gpu-for-deep-learning.html">P7</a>. <b>Why autograd keeps activations:</b> <a href="p4-pytorch-modules-and-autograd.html">P4</a>. <b>Mixed precision:</b> <a href="21-mixed-precision-training.html">Chapter 21</a>.</li>
-        <li>The LLM-specific budget (bytes per parameter for real models, the logits and the KV cache) is in LLMs <a href="../llms/p7-gpu-memory-budgets.html">P7</a> and <a href="../llms/13-training-efficiently-on-one-gpu.html">Chapter 13</a>; sharding across GPUs is in <a href="../ml-ai-systems/23-distributed-training-1.html">ML &amp; AI Systems</a>. This chapter is the general mechanism, measured.</li>
+        <li><b>Allocated vs reserved memory:</b> <a href="p7-the-gpu-for-deep-learning.html">P7</a></li>
+        <li><b>Why autograd keeps activations:</b> <a href="p4-pytorch-modules-and-autograd.html">P4</a></li>
+        <li><b>Mixed precision:</b> <a href="21-mixed-precision-training.html">Chapter 21</a></li>
+        <li><b>Going further:</b> the LLM-specific budget (bytes per parameter for real models, the logits and the KV cache) is in LLMs <a href="../llms/p7-gpu-memory-budgets.html">P7</a> and <a href="../llms/13-training-efficiently-on-one-gpu.html">Chapter 13</a>; sharding across GPUs is in <a href="../ml-ai-systems/23-distributed-training-1.html">ML &amp; AI Systems</a>. This chapter is the general mechanism, measured.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="callout house">
+    <div class="ico">🧪</div>
+    <div class="body"><div class="title">The experiment behind this chapter</div>
+      <p>An 87-million-parameter transformer, trained on batches of 8 sequences of 1,024 tokens in fp32.</p>
+      <ul class="mb0">
+        <li><b>The picture:</b> the saved activations were 4.7 GB of a 5.8 GB peak; weights, gradients and AdamW’s state together were 1.3 GB.</li>
+        <li><b>Growth:</b> activations grew with the number of tokens, not with the square of the sequence length.</li>
+        <li><b>Checkpointing</b> every block cut the peak by 69% for 24% more time per step, and raised the largest batch that fits from 32 to at least 96.</li>
+        <li><b>Accumulating</b> 4 micro-batches of 8 reproduced the batch-32 gradient to within 1 part in 10 million and needed 64% less memory.</li>
+        <li><b>Two catches:</b> with BatchNorm the two were no longer the same, and forgetting to divide the loss made every gradient exactly 4 times too large.</li>
       </ul>
     </div>
   </div>
 
   <h2>Four things in memory, and when they appear</h2>
-  <p>The model: a byte-level GPT with 12 blocks of width 768, 87.0 million parameters, trained with AdamW in fp32 on batches of 8 sequences of 1,024 tokens. <code>torch.cuda.memory_allocated()</code> was read after each phase of the first two steps:</p>
+  <p>During a training step, four kinds of thing occupy GPU memory:</p>
+  <ul>
+    <li><b>Weights:</b> the model’s parameters.</li>
+    <li><b>Gradients:</b> one per parameter, from the backward pass until they are freed.</li>
+    <li><b>Optimiser state:</b> extra per-parameter buffers, such as Adam’s two moving averages.</li>
+    <li><b>Activations:</b> intermediate results saved in the forward pass because the backward pass needs them.</li>
+  </ul>
+  <p>The model here is a byte-level GPT with 12 blocks of width 768 and 87.0 million parameters. It was trained with AdamW in fp32 on batches of 8 sequences of 1,024 tokens. <code>torch.cuda.memory_allocated()</code> was read after each phase of the first two steps:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Moment</th><th>Step 1</th><th>Step 2</th><th>What changed</th></tr></thead>
     <tbody>
       <tr><td>Start</td><td>333 MB</td><td>1,014 MB</td><td>weights (87.0M × 4 bytes = 332 MB), plus AdamW’s state from step 2 on</td></tr>
       <tr><td>After forward</td><td>5,012 MB</td><td>5,684 MB</td><td>+4.67 GB of <b>activations</b> saved for backward</td></tr>
       <tr><td>After backward</td><td>682 MB</td><td>1,346 MB</td><td>activations freed, <b>gradients</b> (332 MB) created</td></tr>
-      <tr><td>After optimiser step</td><td>1,346 MB</td><td>1,346 MB</td><td>step 1 creates AdamW’s two moments (664 MB)</td></tr>
-      <tr><td>After <code>zero_grad(set_to_none=True)</code></td><td>1,014 MB</td><td>1,014 MB</td><td>gradients freed</td></tr>
+      <tr><td>After step</td><td>1,346 MB</td><td>1,346 MB</td><td>the optimiser step; step 1 creates AdamW’s two moments (664 MB)</td></tr>
+      <tr><td>After zero_grad</td><td>1,014 MB</td><td>1,014 MB</td><td><code>zero_grad(set_to_none=True)</code>: gradients freed</td></tr>
       <tr><td><b>Peak</b></td><td>5,142 MB</td><td><b>5,806 MB</b></td><td>end of forward, start of backward</td></tr>
     </tbody>
   </table>
-  <p>Three lessons sit in that table. The optimiser state is created lazily on the first step, so <b>step 1 is not the peak</b>: a run that survives its first step can still run out of memory on its second, and a memory test must run at least two. The fixed costs follow the parameter count: weights 4 bytes, gradients 4, AdamW 8, the familiar 16 bytes per parameter. And the activations dwarf them: 4.67 GB, 80% of the peak, and the only part that depends on the data.</p>
+  </div>
+  <p>Three lessons sit in that table:</p>
+  <ul>
+    <li><b>Step 1 is not the peak.</b> The optimiser state is created lazily on the first step. A run that survives its first step can still run out of memory on its second, so a memory test must run at least two.</li>
+    <li><b>The fixed costs follow the parameter count:</b> weights 4 bytes, gradients 4, AdamW 8. That is the familiar 16 bytes per parameter.</li>
+    <li><b>The activations dwarf them:</b> 4.67 GB, 80% of the peak, and the only part that depends on the data.</li>
+  </ul>
 <pre class="code">torch.cuda.<span class="f">reset_peak_memory_stats</span>()
 loss = <span class="f">model</span>(x, y); loss.<span class="f">backward</span>(); opt.<span class="f">step</span>(); opt.<span class="f">zero_grad</span>(set_to_none=<span class="k">True</span>)
 <span class="f">print</span>(torch.cuda.<span class="f">max_memory_allocated</span>() / <span class="m">2</span>**<span class="m">20</span>)   <span class="c"># the number that decides out-of-memory; measure step 2, not step 1</span></pre>
 
   <h2>Activations grow with tokens</h2>
-  <p>Every operation whose backward pass needs its input or output stores it: the input of each linear layer, the output of each normalisation, the pre-activation of each GELU. For this block that added up to about 16 vectors of width 768 per token per layer, or 0.58 MB per token across the model, and the peak grew by 593 MB for every extra 1,024 tokens. Measured both ways:</p>
+  <p>Every operation whose backward pass needs its input or output stores it. Examples are the input of each linear layer, the output of each normalisation, and the pre-activation of each GELU.</p>
+  <p>For this block that added up to about 16 vectors of width 768 per token per layer, or 0.58 MB per token across the model. The peak grew by 593 MB for every extra 1,024 tokens. Measured both ways, as more sequences and as longer ones:</p>
+  <div class="table-wrap">
   <table class="t cmp">
-    <thead><tr><th>Shape (batch × length)</th><th>Tokens</th><th>Peak memory</th><th>Time per step</th></tr></thead>
+    <thead><tr><th>Batch × length</th><th>Tokens</th><th>Peak memory</th><th>Time per step</th></tr></thead>
     <tbody>
       <tr><td>1 × 1,024</td><td>1,024</td><td>1,675 MB</td><td>43 ms</td></tr>
       <tr><td>4 × 256</td><td>1,024</td><td>1,675 MB</td><td>37 ms</td></tr>
@@ -77,7 +109,15 @@ loss = <span class="f">model</span>(x, y); loss.<span class="f">backward</span>(
       <tr><td>4 × 2,048</td><td>8,192</td><td>5,788 MB</td><td>290 ms</td></tr>
     </tbody>
   </table>
-  <p>Equal token counts gave equal memory, to the megabyte, whether the tokens came as more sequences or longer ones. That is not what the textbook formula for attention says: the attention matrix is length × length, so doubling the length should quadruple its memory. It did not here because <code>F.scaled_dot_product_attention</code> runs a fused kernel (FlashAttention or memory-efficient attention) that computes attention in tiles and never stores the full matrix, recomputing what it needs in the backward pass. The quadratic cost is still there in compute: 8,192 tokens as 4 × 2,048 took 22% longer than as 8 × 1,024. At small sizes the peak stops falling, around 1.7 GB, because it is then set by the optimiser step (weights, AdamW state, gradients and the update’s temporary buffers), not by activations.</p>
+  </div>
+  <p>Equal token counts gave equal memory, to the megabyte, whether the tokens came as more sequences or longer ones.</p>
+  <h3>Why length squared did not show up</h3>
+  <p>That is not what the textbook formula for attention says. The attention matrix is length × length, so doubling the length should quadruple its memory.</p>
+  <p>It did not here because <code>F.scaled_dot_product_attention</code> runs a fused kernel (FlashAttention or memory-efficient attention). That kernel computes attention in tiles and never stores the full matrix, recomputing what it needs in the backward pass.</p>
+  <p>The quadratic cost is still there in compute: 8,192 tokens as 4 × 2,048 took 22% longer than as 8 × 1,024.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">A floor at small sizes</div>
+    <p class="mb0">At small sizes the peak stops falling, at around 1.7 GB. It is then set by the optimiser step (weights, AdamW state, gradients and the update’s temporary buffers), not by activations.</p>
+  </div></div>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Memory lab</span><span class="p-tag">Measured on an RTX 5070 Ti</span></div>
@@ -99,43 +139,99 @@ loss = <span class="f">model</span>(x, y); loss.<span class="f">backward</span>(
   </div>
 
   <h2>Optimiser state and precision</h2>
-  <p>The two levers on the fixed part are the optimiser and the number format. Measured at the same batch of 8 × 1,024:</p>
+  <p>The fixed part of memory has two levers: the optimiser, which sets how many buffers are kept per parameter, and the number format. Measured at the same batch of 8 × 1,024:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Configuration</th><th>Held between steps</th><th>Peak</th><th>Time per step</th></tr></thead>
     <tbody>
       <tr><td>Plain SGD</td><td>332 MB (weights)</td><td>5,124 MB</td><td>232 ms</td></tr>
-      <tr><td>SGD with momentum</td><td>664 MB (+1 buffer)</td><td>5,456 MB</td><td>233 ms</td></tr>
+      <tr><td>SGD + momentum</td><td>664 MB (+1 buffer)</td><td>5,456 MB</td><td>233 ms</td></tr>
       <tr><td>AdamW</td><td>996 MB (+2 buffers)</td><td>5,788 MB</td><td>239 ms</td></tr>
-      <tr><td>AdamW, bf16 autocast</td><td>1,012 MB</td><td><b>3,917 MB</b></td><td><b>97 ms</b></td></tr>
+      <tr><td>AdamW + bf16</td><td>1,012 MB (bf16 autocast)</td><td class="best"><b>3,917 MB</b></td><td class="best"><b>97 ms</b></td></tr>
     </tbody>
   </table>
-  <p>Choosing SGD over AdamW saved 664 MB, 11% of this peak; bf16 autocast saved 1.9 GB, 32%, and ran 2.5 times faster, because most saved activations are now stored in 2 bytes instead of 4. The data-dependent part fell by about 40% rather than half, because autocast keeps some saved tensors, such as normalisation and loss inputs, in fp32. The weights, gradients and optimiser state stay fp32 under autocast. For a small model, activations are where the memory is; for a very large model the 16 bytes per parameter come to dominate, which is the regime of sharded optimisers in ML &amp; AI Systems.</p>
+  </div>
+  <ul>
+    <li><b>SGD over AdamW</b> saved 664 MB, 11% of this peak.</li>
+    <li><b>bf16 autocast</b> saved 1.9 GB, 32%, and ran 2.5 times faster, because most saved activations are now stored in 2 bytes instead of 4.</li>
+  </ul>
+  <p>The data-dependent part fell by about 40% rather than half, because autocast keeps some saved tensors, such as normalisation and loss inputs, in fp32. The weights, gradients and optimiser state also stay fp32 under autocast.</p>
+  <p>For a small model, activations are where the memory is. For a very large model the 16 bytes per parameter come to dominate, which is the regime of sharded optimisers in ML &amp; AI Systems.</p>
 
   <h2>Activation checkpointing</h2>
-  <p>Checkpointing a block means storing only its input during the forward pass and throwing away everything computed inside it. In the backward pass, when the block’s gradients are needed, its forward pass is run again from the stored input to rebuild the activations, which are used once and freed. Memory falls to one block’s worth of internals plus the stored inputs; the price is running the forward pass of the checkpointed blocks twice.</p>
+  <p>Checkpointing trades compute for memory. Checkpointing a block works in two halves:</p>
+  <ol>
+    <li><b>Forward pass:</b> store only the block’s input, and throw away everything computed inside it.</li>
+    <li><b>Backward pass:</b> when the block’s gradients are needed, run its forward pass again from the stored input to rebuild the activations, use them once, and free them.</li>
+  </ol>
+  <p>Memory falls to one block’s worth of internals plus the stored inputs. The price is running the forward pass of the checkpointed blocks twice.</p>
 <pre class="code"><span class="k">from</span> torch.utils.checkpoint <span class="k">import</span> checkpoint
 <span class="k">for</span> i, block <span class="k">in</span> <span class="f">enumerate</span>(self.blocks):
     x = <span class="f">checkpoint</span>(block, x, use_reentrant=<span class="k">False</span>) <span class="k">if</span> i % every == <span class="m">0</span> <span class="k">else</span> <span class="f">block</span>(x)</pre>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Blocks checkpointed</th><th>Peak memory</th><th>Time per step</th></tr></thead>
     <tbody>
       <tr><td>None</td><td>5,788 MB</td><td>238 ms</td></tr>
-      <tr><td>Every 4th (3 of 12)</td><td>4,707 MB (−19%)</td><td>253 ms (+6%)</td></tr>
-      <tr><td>Every 2nd (6 of 12)</td><td>3,625 MB (−37%)</td><td>267 ms (+12%)</td></tr>
-      <tr><td>Every block</td><td><b>1,812 MB (−69%)</b></td><td>296 ms (+24%)</td></tr>
+      <tr><td>Every 4th</td><td>4,707 MB (−19%)</td><td>253 ms (+6%)</td></tr>
+      <tr><td>Every 2nd</td><td>3,625 MB (−37%)</td><td>267 ms (+12%)</td></tr>
+      <tr><td>Every block</td><td class="best"><b>1,812 MB (−69%)</b></td><td>296 ms (+24%)</td></tr>
     </tbody>
   </table>
-  <p>The trade is linear: each checkpointed block saves about 330 MB and costs about 5 ms. The full cost, 24%, is within the usual rule of thumb of up to a third: one extra forward pass of every block. The point of checkpointing is what the saved memory buys. In bf16, without it the largest batch that fit was 32 sequences; with every block checkpointed, 96, the largest tried, still fit in 7.8 GB. Throughput fell from 93,600 to 78,700 tokens per second. So checkpointing is not a speed-up: it is how you fit a batch, a sequence length or a model that otherwise would not fit at all.</p>
+  </div>
+  <p>“Every 4th” is 3 of the 12 blocks, and “every 2nd” is 6 of them. The trade is linear: each checkpointed block saves about 330 MB and costs about 5 ms.</p>
+  <p>The full cost, 24%, is within the usual rule of thumb of up to a third, since it is one extra forward pass of every block.</p>
+  <h3>What the saved memory buys</h3>
+  <p>The point of checkpointing is what the freed memory lets you run. In bf16:</p>
+  <ul>
+    <li><b>Without checkpointing,</b> the largest batch that fit was 32 sequences.</li>
+    <li><b>With every block checkpointed,</b> 96, the largest tried, still fit in 7.8 GB.</li>
+  </ul>
+  <p>Throughput fell from 93,600 to 78,700 tokens per second.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: checkpointing is for fitting, not speed</div>
+    <p class="mb0">Checkpointing is not a speed-up. It is how you fit a batch, a sequence length or a model that otherwise would not fit at all, so checkpoint only as many blocks as you need.</p>
+  </div></div>
 
   <h2>Gradient accumulation</h2>
-  <p>The other way to fit a batch is to not hold it all at once. Split it into k micro-batches, run forward and backward on each, let the gradients add up in <code>.grad</code>, and take one optimiser step. Because the loss is a mean over examples, each micro-batch’s loss must be divided by k so that the sum of the parts equals the mean of the whole.</p>
+  <p>The other way to fit a batch is to not hold it all at once:</p>
+  <ol>
+    <li>Split the batch into k micro-batches.</li>
+    <li>Run forward and backward on each, letting the gradients add up in <code>.grad</code>.</li>
+    <li>Take one optimiser step.</li>
+  </ol>
+  <p>Because the loss is a mean over examples, each micro-batch’s loss must be divided by k, so that the sum of the parts equals the mean of the whole.</p>
 <pre class="code">opt.<span class="f">zero_grad</span>(set_to_none=<span class="k">True</span>)
 <span class="k">for</span> xs, ys <span class="k">in</span> <span class="f">zip</span>(x.<span class="f">chunk</span>(k), y.<span class="f">chunk</span>(k)):
     (<span class="f">loss_fn</span>(<span class="f">model</span>(xs), ys) / k).<span class="f">backward</span>()   <span class="c"># gradients add up; the / k makes the sum a mean</span>
 opt.<span class="f">step</span>()</pre>
-  <p>Checked in fp32 against a single batch of 32: splits of 2 × 16, 4 × 8, 8 × 4 and 32 × 1 all matched it to a relative difference of 1.3 to 1.5 × 10⁻⁷, which is float rounding from adding in a different order. Leaving out the <code>/ k</code> with 4 micro-batches gave a gradient norm exactly 4.0 times too large. With plain SGD that is a learning rate 4 times too large; with Adam it mostly cancels (Adam divides by the gradient’s own scale), but gradient clipping thresholds and the balance against weight decay silently change, so the bug can sit unnoticed in an Adam run and appear when someone switches optimiser.</p>
-  <p>Exactness depends on every example’s loss being independent of the others in its batch, and one common layer breaks that. <b>BatchNorm</b> normalises with the statistics of the batch it sees, so a micro-batch of 8 is normalised differently from the full 64. On a small CIFAR-10 CNN the accumulated gradient’s cosine similarity to the true batch-64 gradient was 0.998 with 2 micro-batches, 0.986 with 8 and 0.954 with 32, a relative error of 31%; without BatchNorm it was identical. The update is still a reasonable gradient, but it is a batch-of-2 BatchNorm gradient, not a batch-of-64 one. LayerNorm, RMSNorm and GroupNorm work per example and accumulate exactly. Losses that average over a variable number of tokens per micro-batch have the same problem in a milder form: divide by the total token count of the whole batch, not by k.</p>
-  <p>What it costs, for the same 32-sequence update in bf16:</p>
+  <h3>It is exact, if you divide</h3>
+  <p>The splits were checked in fp32 against a single batch of 32. Splits of 2 × 16, 4 × 8, 8 × 4 and 32 × 1 all matched it to a relative difference of 1.3 to 1.5 × 10⁻⁷. That is float rounding from adding in a different order.</p>
+  <p>Leaving out the <code>/ k</code> with 4 micro-batches gave a gradient norm exactly 4.0 times too large. What that does depends on the optimiser:</p>
+  <ul>
+    <li><b>With plain SGD,</b> it is a learning rate 4 times too large.</li>
+    <li><b>With Adam,</b> it mostly cancels, because Adam divides by the gradient’s own scale. But gradient clipping thresholds and the balance against weight decay silently change.</li>
+  </ul>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">A bug Adam hides</div>
+    <p class="mb0">A missing <code>/ k</code> can sit unnoticed in an Adam run and appear only when someone switches optimiser.</p>
+  </div></div>
+  <h3>BatchNorm breaks the equivalence</h3>
+  <p>Exactness depends on every example’s loss being independent of the others in its batch, and one common layer breaks that. <b>BatchNorm</b> normalises with the statistics of the batch it sees, so a micro-batch of 8 is normalised differently from the full 64.</p>
+  <p>On a small CIFAR-10 CNN, the accumulated gradient’s cosine similarity to the true batch-64 gradient was:</p>
+  <ul>
+    <li><b>0.998</b> with 2 micro-batches;</li>
+    <li><b>0.986</b> with 8;</li>
+    <li><b>0.954</b> with 32, a relative error of 31%.</li>
+  </ul>
+  <p>Without BatchNorm it was identical. The update is still a reasonable gradient, but it is a batch-of-2 BatchNorm gradient, not a batch-of-64 one.</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: per-example normalisation, and the right divisor</div>
+    <ul class="mb0">
+      <li>LayerNorm, RMSNorm and GroupNorm work per example and accumulate exactly.</li>
+      <li>Losses that average over a variable number of tokens per micro-batch have the same problem in a milder form: divide by the total token count of the whole batch, not by k.</li>
+    </ul>
+  </div></div>
+  <h3>What it costs</h3>
+  <p>For the same 32-sequence update in bf16:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Split</th><th>Peak memory</th><th>Time per update</th></tr></thead>
     <tbody>
@@ -143,10 +239,19 @@ opt.<span class="f">step</span>()</pre>
       <tr><td>2 × 16</td><td>6,927 MB</td><td>365 ms (+5%)</td></tr>
       <tr><td>4 × 8</td><td>4,258 MB (−64%)</td><td>366 ms (+5%)</td></tr>
       <tr><td>8 × 4</td><td>2,902 MB</td><td>394 ms (+13%)</td></tr>
-      <tr><td>32 × 1</td><td>1,877 MB</td><td>554 ms (+59%)</td></tr>
+      <tr><td>32 × 1</td><td>1,877 MB</td><td><span class="cx bad">554 ms (+59%)</span></td></tr>
     </tbody>
   </table>
-  <p>As long as each micro-batch keeps the GPU busy, splitting is nearly free, and the training is the same: a small model trained for 1,500 updates with batch 32 reached 2.055 bits per byte, and with 8 accumulated micro-batches of 4 reached 2.053, with curves that lie on top of each other (the small difference is bf16 rounding). On that small model each micro-batch of 4 sequences was too little work for the GPU, so the accumulated run took 74 seconds instead of 24. Use the largest micro-batch that fits, and accumulate only the rest.</p>
+  </div>
+  <p>As long as each micro-batch keeps the GPU busy, splitting is nearly free, and the training is the same. A small model trained for 1,500 updates reached:</p>
+  <ul>
+    <li><b>2.055 bits per byte</b> with batch 32;</li>
+    <li><b>2.053 bits per byte</b> with 8 accumulated micro-batches of 4.</li>
+  </ul>
+  <p>The curves lie on top of each other; the small difference is bf16 rounding. On that small model, though, each micro-batch of 4 sequences was too little work for the GPU, so the accumulated run took 74 seconds instead of 24.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: the largest micro-batch that fits</div>
+    <p class="mb0">Use the largest micro-batch that fits, and accumulate only the rest.</p>
+  </div></div>
 
   <figure class="flow">
     <ol>
@@ -161,7 +266,10 @@ opt.<span class="f">step</span>()</pre>
 
   <div class="callout usecase">
     <div class="ico">🩻</div>
-    <div class="body"><div class="title">Use case: a 3-D segmentation model on 512³ scans</div><p>A medical-imaging team trains a 3-D U-Net on CT volumes. One volume at full resolution needs 38 GB of activations, and their GPUs have 24 GB. They switch to bf16 autocast first (activations drop by about a third), then checkpoint the two highest-resolution encoder and decoder stages, which hold most of the activation memory, and leave the rest alone: the step is 15% slower and one volume fits. They want an effective batch of 8, so they accumulate 8 micro-batches of 1. Their network uses BatchNorm, which at a micro-batch of 1 normalises each volume by its own statistics and trains badly; they replace it with GroupNorm, which works per example, and accumulation becomes exact.</p></div>
+    <div class="body"><div class="title">Use case: a 3-D segmentation model on 512³ scans</div><p>A medical-imaging team trains a 3-D U-Net on CT volumes. One volume at full resolution needs 38 GB of activations, and their GPUs have 24 GB.</p>
+      <p>They switch to bf16 autocast first, and activations drop by about a third. Then they checkpoint the two highest-resolution encoder and decoder stages, which hold most of the activation memory, and leave the rest alone. The step is 15% slower and one volume fits.</p>
+      <p>They want an effective batch of 8, so they accumulate 8 micro-batches of 1.</p>
+      <p class="mb0">Their network uses BatchNorm, which at a micro-batch of 1 normalises each volume by its own statistics and trains badly. They replace it with GroupNorm, which works per example, and accumulation becomes exact.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -176,9 +284,9 @@ opt.<span class="f">step</span>()</pre>
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> What uses GPU memory during training, and which part grows with the batch?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Four things. The weights, the gradients (same size as the weights, from backward until they are freed), the optimiser state (two more copies for Adam) and the activations saved in the forward pass for the backward pass. The first three are fixed per parameter, about 16 bytes with fp32 AdamW, and the optimiser state only appears at the first step, so the second step is the real peak. Activations scale with the number of tokens or examples in the batch. On an 87M-parameter transformer at 8 × 1,024 tokens they were 4.7 GB of a 5.8 GB peak, and with fused attention they grew with batch × length, not with length squared.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Four things: the weights; the gradients (same size as the weights, from backward until they are freed); the optimiser state (two more copies for Adam); and the activations saved in the forward pass for the backward pass.</p><p>The first three are fixed per parameter, about 16 bytes with fp32 AdamW. The optimiser state only appears at the first step, so the second step is the real peak.</p><p>Activations scale with the number of tokens or examples in the batch. On an 87M-parameter transformer at 8 × 1,024 tokens they were 4.7 GB of a 5.8 GB peak, and with fused attention they grew with batch × length, not with length squared.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Your model runs out of memory at the batch size you need. Walk through your options and their costs.</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>First bf16 autocast, which shrank the peak by a third and was faster. Then gradient accumulation with the largest micro-batch that fits: 4 × 8 instead of 1 × 32 used 64% less memory for 5% more time and gave the same gradient to 1e-7, provided I divide each micro-batch loss by the number of micro-batches and the model has no BatchNorm, which breaks the equivalence. If one micro-batch of the size I need still does not fit, activation checkpointing: every block cut memory by 69% for 24% more time, and partial checkpointing is linear in between, so I checkpoint only what I need. After that, a lighter optimiser state, and finally sharding across GPUs.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>First, bf16 autocast, which shrank the peak by a third and was faster.</p><p>Then gradient accumulation with the largest micro-batch that fits. 4 × 8 instead of 1 × 32 used 64% less memory for 5% more time and gave the same gradient to 1e-7. That holds provided I divide each micro-batch loss by the number of micro-batches, and the model has no BatchNorm, which breaks the equivalence.</p><p>If one micro-batch of the size I need still does not fit, activation checkpointing. Checkpointing every block cut memory by 69% for 24% more time, and partial checkpointing is linear in between, so I checkpoint only what I need. After that comes a lighter optimiser state, and finally sharding across GPUs.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->

@@ -26,8 +26,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Chapter 21</span><span class="pill">Advanced</span><span class="pill">⏱ 45 min</span></div>
     <h1>Mixed <span class="grad">Precision Training</span></h1>
-    <p class="lead">A modern GPU does 16-bit matrix arithmetic several times faster than 32-bit, and 16-bit tensors take half the memory and half the bandwidth. <b>Mixed precision</b> training takes that speed without paying for it in accuracy: the expensive operations run in 16 bits, the numerically delicate ones stay in 32, and the weights the optimiser updates stay in 32. Two 16-bit formats compete. <b>bf16</b> has fp32’s range and little precision; <b>fp16</b> has more precision and a range so narrow that gradients fall out of the bottom of it, which is what <b>loss scaling</b> exists to fix.</p>
-    <p class="lead">This chapter measures the whole recipe on an RTX 5070 Ti. bf16 autocast made a CIFAR-10 CNN 1.6 times faster and a matmul-heavy MLP 2.8 times faster, at the same accuracy. Gradients turned out to be far smaller than the textbook picture: in the CNN, the median gradient flowing back through the activations was 2 × 10⁻⁸, and 64% of those values were too small for fp16 to represent at all. The CNN shrugged that off; a small transformer language model trained in fp16 without a loss scaler did not, ending 0.8 bits per byte worse than with one. And one result nobody warns you about: the same CNN in fp32 ran over four times slower when its tensors were stored channels-last.</p>
+    <p class="lead">A modern GPU does 16-bit matrix arithmetic several times faster than 32-bit, and 16-bit tensors take half the memory and half the bandwidth. <b>Mixed precision</b> training takes that speed without paying for it in accuracy: the expensive operations run in 16 bits, while the delicate ones and the weights stay in 32.</p>
+    <p class="lead">Two 16-bit formats compete. <b>bf16</b> has fp32’s range but little precision. <b>fp16</b> has more precision, but a range so narrow that gradients fall out of the bottom of it, which is what <b>loss scaling</b> exists to fix. This chapter measures the whole recipe.</p>
     <ul class="objectives">
       <li><span>Explain what autocast runs in 16 bits, what it keeps in 32, and why the weights stay fp32</span></li>
       <li><span>Measure the speed, memory and accuracy of fp32, TF32, bf16 and fp16 training</span></li>
@@ -41,14 +41,32 @@
     <div class="ico">📚</div>
     <div class="body"><div class="title">What you need before this chapter</div>
       <ul class="mb0">
-        <li><b>The formats themselves</b> (bits, range, precision, absorption, rounding error in a matmul): <a href="p3-floating-point-for-deep-learning.html">P3</a>. <b>Tensor cores and timing a GPU properly:</b> <a href="p7-the-gpu-for-deep-learning.html">P7</a>.</li>
-        <li>The same recipe applied to GPT-2, with tokens per second and MFU, is in LLMs <a href="../llms/13-training-efficiently-on-one-gpu.html">Chapter 13</a>. This chapter covers the mechanism and its failure modes on several kinds of network.</li>
+        <li><b>The formats themselves</b> (bits, range, precision, absorption, rounding error in a matmul): <a href="p3-floating-point-for-deep-learning.html">P3</a></li>
+        <li><b>Tensor cores and timing a GPU properly:</b> <a href="p7-the-gpu-for-deep-learning.html">P7</a></li>
+        <li><b>Going further:</b> the same recipe applied to GPT-2, with tokens per second and MFU, is in LLMs <a href="../llms/13-training-efficiently-on-one-gpu.html">Chapter 13</a>. This chapter covers the mechanism and its failure modes on several kinds of network.</li>
       </ul>
     </div>
   </div>
 
+  <div class="callout house">
+    <div class="ico">🧪</div>
+    <div class="body"><div class="title">The experiments behind this chapter</div>
+      <p>Every number here was measured on an RTX 5070 Ti.</p>
+      <ul class="mb0">
+        <li><b>Speed:</b> bf16 autocast made a CIFAR-10 CNN 1.6 times faster and a matmul-heavy MLP 2.8 times faster, at the same accuracy.</li>
+        <li><b>Gradient sizes:</b> gradients were far smaller than the textbook picture. In the CNN, the median gradient flowing back through the activations was 2 × 10⁻⁸, and 64% of those values were too small for fp16 to represent at all.</li>
+        <li><b>Loss scaling:</b> the CNN shrugged that off. A small transformer language model trained in fp16 without a loss scaler did not: it ended 0.8 bits per byte worse than with one.</li>
+        <li><b>Memory layout:</b> one result nobody warns you about. The same CNN in fp32 ran over four times slower when its tensors were stored channels-last.</li>
+      </ul>
+    </div>
+  </div>
   <h2>What autocast does</h2>
-  <p>Inside a <code>torch.autocast</code> block, each operation is run in the precision PyTorch has listed for it. Matrix multiplies and convolutions, which are most of the arithmetic and gain the most from tensor cores, run in the 16-bit format. Operations that are sensitive to rounding or range, such as softmax, log, exponentials, normalisation layers, losses and large reductions, are run in fp32. Everything outside the block, including the weights, their gradients and the optimiser state, stays fp32: the weights are cast to 16 bits on the way into each matmul, and the gradients are cast back to fp32 on the way out.</p>
+  <p><b>Autocast</b> is PyTorch’s automatic mixed precision. Inside a <code>torch.autocast</code> block, each operation runs in the precision PyTorch has listed for it:</p>
+  <ul>
+    <li><b>16 bits:</b> matrix multiplies and convolutions. They are most of the arithmetic, and gain the most from tensor cores.</li>
+    <li><b>fp32:</b> operations that are sensitive to rounding or range, such as softmax, log, exponentials, normalisation layers, losses and large reductions.</li>
+    <li><b>fp32, outside the block:</b> the weights, their gradients and the optimiser state. The weights are cast to 16 bits on the way into each matmul, and the gradients are cast back to fp32 on the way out.</li>
+  </ul>
 <pre class="code"><span class="c"># bf16: fp32's range, so no scaler is needed</span>
 <span class="k">with</span> torch.<span class="f">autocast</span>(<span class="s">"cuda"</span>, dtype=torch.bfloat16):
     loss = <span class="f">loss_fn</span>(<span class="f">model</span>(x), y)
@@ -61,23 +79,37 @@ scaler = torch.amp.<span class="f">GradScaler</span>(<span class="s">"cuda"</spa
 scaler.<span class="f">scale</span>(loss).<span class="f">backward</span>()
 scaler.<span class="f">unscale_</span>(opt); torch.nn.utils.<span class="f">clip_grad_norm_</span>(model.<span class="f">parameters</span>(), <span class="m">1.0</span>)   <span class="c"># clip the real gradients, not the scaled ones</span>
 scaler.<span class="f">step</span>(opt); scaler.<span class="f">update</span>(); opt.<span class="f">zero_grad</span>()</pre>
-  <p>Why the weights stay fp32: an update is usually a tiny fraction of the weight it changes, and 16-bit formats cannot represent the sum. A bf16 weight of 1.0 given 1,000 updates of −0.0001 was still exactly 1.0 afterwards, because 0.9999 rounds back to 1.0 in bf16 every time; the fp32 copy reached 0.89998 (the absorption effect from P3). Keeping an fp32 <b>master copy</b> costs memory but lets small updates accumulate.</p>
+  <h3>Why the weights stay fp32</h3>
+  <p>An update is usually a tiny fraction of the weight it changes, and 16-bit formats cannot represent the sum. This is the absorption effect from P3.</p>
+  <ul>
+    <li><b>bf16:</b> a weight of 1.0 given 1,000 updates of −0.0001 was still exactly 1.0 afterwards, because 0.9999 rounds back to 1.0 in bf16 every time.</li>
+    <li><b>fp32:</b> the same weight reached 0.89998.</li>
+  </ul>
+  <p>Keeping an fp32 <b>master copy</b> of the weights costs memory, but lets small updates accumulate.</p>
 
   <h2>Speed, memory and accuracy</h2>
-  <p>A 5-layer CIFAR-10 CNN (128 to 512 channels, BatchNorm, 2.2 million parameters), trained for 8 epochs with the same seed, schedule and augmentation in each format:</p>
+  <p>Speed is the reason to use mixed precision, so it is measured first, together with memory and accuracy. The first test is a 5-layer CIFAR-10 CNN (128 to 512 channels, BatchNorm, 2.2 million parameters). It was trained for 8 epochs in each format, with the same seed, schedule and augmentation.</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Training precision</th><th>Seconds per epoch</th><th>Peak memory</th><th>Test accuracy</th></tr></thead>
     <tbody>
       <tr><td>fp32</td><td>5.29</td><td>4,020 MB</td><td>87.58%</td></tr>
-      <tr><td>TF32 (fp32 storage, 10-bit mantissa in the tensor cores)</td><td>5.67</td><td>2,250 MB</td><td>87.21%</td></tr>
+      <tr><td>TF32</td><td>5.67</td><td>2,250 MB</td><td>87.21%</td></tr>
       <tr><td><b>bf16 autocast</b></td><td><b>3.29</b></td><td><b>1,755 MB</b></td><td><b>87.60%</b></td></tr>
       <tr><td>fp16 autocast, no scaler</td><td>3.37</td><td>1,764 MB</td><td>87.13%</td></tr>
       <tr><td>fp16 autocast + GradScaler</td><td>3.22</td><td>1,755 MB</td><td>87.50%</td></tr>
-      <tr><td>Pure bf16 (weights and optimiser in bf16 too)</td><td>3.24</td><td>1,741 MB</td><td>86.92%</td></tr>
+      <tr><td>Pure bf16</td><td>3.24</td><td>1,741 MB</td><td>86.92%</td></tr>
     </tbody>
   </table>
-  <p>Both 16-bit formats ran an epoch about 1.6 times faster than fp32 and used less than half the memory, at the same accuracy: these are single runs, so differences of a few tenths of a point are not a ranking. TF32 did nothing for this network’s speed. A convolutional network at this size spends much of its step on BatchNorm, ReLU and pooling, which are limited by memory bandwidth rather than arithmetic (Chapter 22 profiles it), so faster multiplies help less. Its lower peak is not from smaller tensors, since TF32 stores fp32, but from the convolution algorithms cuDNN chose and the scratch space they need.</p>
-  <p>Where the arithmetic dominates, the gains are larger. One training step of a 4,096 → 8,192 → 8,192 → 8,192 → 10 MLP on a batch of 4,096:</p>
+  </div>
+  <p>TF32 keeps fp32 storage but uses a 10-bit mantissa in the tensor cores. Pure bf16 keeps the weights and optimiser state in bf16 too. Reading the table:</p>
+  <ul>
+    <li><b>Both 16-bit formats</b> ran an epoch about 1.6 times faster than fp32 and used less than half the memory, at the same accuracy. These are single runs, so differences of a few tenths of a point are not a ranking.</li>
+    <li><b>TF32 did nothing for this network’s speed.</b> A convolutional network at this size spends much of its step on BatchNorm, ReLU and pooling. Those are limited by memory bandwidth rather than arithmetic (Chapter 22 profiles it), so faster multiplies help less.</li>
+    <li><b>TF32’s lower peak memory</b> is not from smaller tensors, since TF32 stores fp32. It comes from the convolution algorithms cuDNN chose, and the scratch space they need.</li>
+  </ul>
+  <p>Where the arithmetic dominates, the gains are larger. The second test is one training step of a 4,096 → 8,192 → 8,192 → 8,192 → 10 MLP on a batch of 4,096:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Precision</th><th>ms per step</th><th>Speed-up</th></tr></thead>
     <tbody>
@@ -87,19 +119,32 @@ scaler.<span class="f">step</span>(opt); scaler.<span class="f">update</span>();
       <tr><td>fp16 autocast</td><td>47.5</td><td>2.8×</td></tr>
     </tbody>
   </table>
-  <p>Pure bf16, with the weights themselves in bf16, lost 0.7 points in 8 epochs: absorption swallowed the smallest updates. It is used for very large models where the fp32 master copy is too expensive, usually with tricks such as stochastic rounding or Kahan summation in the optimiser; for everything else, keep fp32 master weights.</p>
+  </div>
+  <p>Back on the CNN, pure bf16, with the weights themselves in bf16, lost 0.7 points in 8 epochs: absorption swallowed the smallest updates.</p>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: keep fp32 master weights</div>
+    <p class="mb0">Pure bf16 is used for very large models where the fp32 master copy is too expensive, usually with tricks such as stochastic rounding or Kahan summation in the optimiser. For everything else, keep fp32 master weights.</p>
+  </div></div>
 
   <h2>How small gradients really are</h2>
-  <p>fp16’s smallest normal number is 2⁻¹⁴ ≈ 6.1 × 10⁻⁵; below that it has subnormals with fewer significant bits, down to 2⁻²⁴ ≈ 6 × 10⁻⁸, and anything smaller becomes 0. P3 found that a small MLP’s weight gradients mostly fit. The gradients that flow backwards through the network’s activations, which the backward pass computes in 16 bits under autocast, are much smaller, because the loss is an average over the batch and every element’s share is divided by its size. Measured in fp32 on the CIFAR CNN after 2 epochs:</p>
+  <p>fp16’s narrow range is its weakness. Values fall into three bands:</p>
+  <ul>
+    <li><b>Normal:</b> 2⁻¹⁴ ≈ 6.1 × 10⁻⁵ and above, with full precision.</li>
+    <li><b>Subnormal:</b> from 2⁻¹⁴ down to 2⁻²⁴ ≈ 6 × 10⁻⁸, with fewer significant bits.</li>
+    <li><b>Zero:</b> anything smaller becomes 0.</li>
+  </ul>
+  <p>P3 found that a small MLP’s weight gradients mostly fit. The gradients that flow backwards through the network’s activations are a different matter. Under autocast, the backward pass computes them in 16 bits, and they are much smaller. The loss is an average over the batch, so every element’s share is divided by the batch size.</p>
+  <p>Gradient magnitudes were measured in fp32, on the CIFAR CNN after 2 epochs, and on a small byte-level transformer language model (LM):</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Gradients</th><th>Median magnitude</th><th>fp16 subnormal (precision lost)</th><th>Below fp16’s range (become 0)</th></tr></thead>
     <tbody>
       <tr><td>CNN, weights</td><td>4.2 × 10⁻⁴</td><td>8.5%</td><td>0.008%</td></tr>
       <tr><td>CNN, activations (conv outputs)</td><td>1.9 × 10⁻⁸</td><td>36.0%</td><td><b>64.0%</b></td></tr>
-      <tr><td>Byte-level transformer LM, weights</td><td>1.5 × 10⁻⁴</td><td>30.9%</td><td>0.07%</td></tr>
-      <tr><td>Byte-level transformer LM, activations (block outputs)</td><td>2.0 × 10⁻⁶</td><td><b>98.5%</b></td><td>1.5%</td></tr>
+      <tr><td>LM, weights</td><td>1.5 × 10⁻⁴</td><td>30.9%</td><td>0.07%</td></tr>
+      <tr><td>LM, activations (block outputs)</td><td>2.0 × 10⁻⁶</td><td><b>98.5%</b></td><td>1.5%</td></tr>
     </tbody>
   </table>
+  </div>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Precision lab</span><span class="p-tag">Measured on an RTX 5070 Ti</span></div>
@@ -123,7 +168,15 @@ scaler.<span class="f">step</span>(opt); scaler.<span class="f">update</span>();
     <div class="panel-foot">CNN: 5 conv layers (128, 128, 256, 256, 512 channels) with BatchNorm, CIFAR-10, SGD with Nesterov momentum, one-cycle schedule to 0.1, batch 256, flip and crop augmentation, 8 epochs, one seed; seconds per epoch include augmentation. The channels-last run is the same experiment with the model and data stored NHWC. MLP: mean of 10 training steps after 3 warm-up steps. Gradient histograms: fp32 models, one batch, magnitudes in powers of ten; activation gradients taken at conv outputs (CNN, after 2 epochs) and block outputs (LM, at initialisation). LM: a byte-level GPT, 6 blocks of width 384, AdamW 1e-3 with warm-up and cosine decay, gradient clipping 1.0, 2,000 steps of 32 × 256 bytes of WikiText-2, validation bits per byte.</div>
   </div>
 
-  <p>Most of the CNN’s activation gradients were too small for fp16, and yet the CNN trained in fp16 without a scaler to within half a point of fp32. A weight’s gradient is a sum over every position and example in the batch, and that sum is dominated by the largest terms; losing the smallest ones changed only 0.004% of the weight-gradient values to zero. The transformer was not so lucky. In fp16 it would lose 1.5% of its activation gradients outright, and almost all the rest would be subnormals with reduced precision, and it trained badly:</p>
+  <h3>Why the CNN survived and the transformer did not</h3>
+  <p>Most of the CNN’s activation gradients were too small for fp16, and yet the CNN trained in fp16 without a scaler to within half a point of fp32. The reason is how weight gradients are built:</p>
+  <ul>
+    <li>A weight’s gradient is a sum over every position and example in the batch.</li>
+    <li>That sum is dominated by its largest terms.</li>
+    <li>Losing the smallest terms changed only 0.004% of the weight-gradient values to zero.</li>
+  </ul>
+  <p>The transformer was not so lucky. In fp16 it would lose 1.5% of its activation gradients outright, and almost all the rest would be subnormals with reduced precision. It trained badly:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Byte-level LM, 2,000 steps</th><th>Validation bits per byte</th><th>Weight gradients exactly 0</th></tr></thead>
     <tbody>
@@ -133,10 +186,24 @@ scaler.<span class="f">step</span>(opt); scaler.<span class="f">update</span>();
       <tr><td>fp16 autocast + GradScaler</td><td>1.951</td><td>(scale 65,536, no skipped steps)</td></tr>
     </tbody>
   </table>
-  <p>(The 0.6% of zeros in fp32 are mostly embedding rows for byte values that did not occur in the batch: Chapter 20’s sparse gradients.) Loss scaling multiplies the loss by a large factor S before <code>backward()</code>, so every gradient in the chain is S times larger and lands inside fp16’s range; the scaler divides the weight gradients by S before the optimiser uses them. <code>GradScaler</code> starts at S = 65,536, halves it and skips the step whenever a gradient overflows to inf or NaN, and doubles it after 2,000 clean steps. In this run it never needed to change: 65,536 moved the gradients into range and nothing overflowed. It cost nothing measurable, which is the point: in fp16, always use it. bf16 needs none, because its range is fp32’s; its 8-bit precision rounds each gradient, but rounding is an error networks tolerate, and a zero is not.</p>
+  </div>
+  <p>The 0.6% of zeros in fp32 are mostly embedding rows for byte values that did not occur in the batch: Chapter 20’s sparse gradients.</p>
+  <h3>How loss scaling works</h3>
+  <ol>
+    <li>Multiply the loss by a large factor S before <code>backward()</code>. Every gradient in the chain is then S times larger, and lands inside fp16’s range.</li>
+    <li>Divide the weight gradients by S before the optimiser uses them.</li>
+    <li>Adjust S as training goes. <code>GradScaler</code> starts at S = 65,536. Whenever a gradient overflows to inf or NaN, it halves S and skips the step. After 2,000 clean steps, it doubles S.</li>
+  </ol>
+  <p>In this run the scale never needed to change: 65,536 moved the gradients into range, and nothing overflowed. It cost nothing measurable, which is the point.</p>
+  <p>bf16 needs no scaler, because its range is fp32’s. Its 8-bit precision rounds each gradient, but rounding is an error networks tolerate, and a zero is not.</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The rule: in fp16, always use GradScaler</div>
+    <p class="mb0">You cannot tell in advance whether your network is the CNN, which survived without it, or the transformer, which ended 0.8 bits per byte worse. With bf16, no scaler is needed.</p>
+  </div></div>
 
   <h2>The layout trap</h2>
-  <p>The first run of this chapter’s experiment gave absurd numbers: fp32 at 23.4 seconds an epoch, fp16 at 14.8, and bf16 at 2.8. The cause was the memory layout. The data had been loaded in a way that left it stored channels-last (NHWC), and the convolution kernels cuDNN picked for that layout on this GPU were fast in bf16 and very slow in fp32 and fp16:</p>
+  <p>A tensor’s <b>memory layout</b> is the order its elements are stored in. Images default to NCHW (batch, channels, height, width); <b>channels-last</b> (NHWC) stores the channels of each pixel next to each other.</p>
+  <p>The first run of this chapter’s experiment gave absurd numbers: fp32 at 23.4 seconds an epoch, fp16 at 14.8, and bf16 at 2.8. The cause was the memory layout. The data had been loaded in a way that left it stored channels-last. The convolution kernels cuDNN picked for that layout on this GPU were fast in bf16, and very slow in fp32 and fp16:</p>
+  <div class="table-wrap">
   <table class="t cmp">
     <thead><tr><th>Seconds per epoch</th><th>NCHW (default)</th><th>Channels-last (NHWC)</th></tr></thead>
     <tbody>
@@ -145,7 +212,11 @@ scaler.<span class="f">step</span>(opt); scaler.<span class="f">update</span>();
       <tr><td>bf16 autocast</td><td>3.29</td><td><b>2.80</b> (15% faster)</td></tr>
     </tbody>
   </table>
-  <p>Channels-last is the layout tensor cores prefer and is usually recommended together with mixed precision, and for bf16 it was indeed the fastest configuration measured. But the right layout depends on the precision, the GPU and the library version, and a layout change can happen by accident: a <code>permute</code> without <code>.contiguous()</code> is enough. Accuracy was unaffected either way; only the clock noticed. Chapter 22 finds this kind of problem with the profiler.</p>
+  </div>
+  <p>Channels-last is the layout tensor cores prefer, and it is usually recommended together with mixed precision. For bf16 it was indeed the fastest configuration measured. Accuracy was unaffected either way; only the clock noticed.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Layouts change by accident</div>
+    <p class="mb0">The right layout depends on the precision, the GPU and the library version. A layout change can happen by accident: a <code>permute</code> without <code>.contiguous()</code> is enough. Time both layouts for your setup; Chapter 22 finds this kind of problem with the profiler.</p>
+  </div></div>
 
   <figure class="flow">
     <ol>
@@ -160,7 +231,9 @@ scaler.<span class="f">step</span>(opt); scaler.<span class="f">update</span>();
 
   <div class="callout usecase">
     <div class="ico">🛰️</div>
-    <div class="body"><div class="title">Use case: moving a satellite-image segmentation model to mixed precision</div><p>A team trains a U-Net on 512 × 512 satellite tiles on older V100 GPUs, which have fp16 tensor cores but no bf16. They wrap the forward pass in fp16 autocast and add GradScaler, but their training loop clips gradients to a norm of 1 and they at first clip the <i>scaled</i> gradients, which are 65,536 times larger, so every step is clipped to almost nothing and the loss stalls. Calling <code>scaler.unscale_(opt)</code> before clipping fixes it. They then check the speed-up properly: 1.9 times faster with NCHW, but slower than fp32 when someone’s data-loading change left the tiles channels-last. A profile shows the convolution kernels as the culprit, and one <code>.contiguous()</code> restores the speed.</p></div>
+    <div class="body"><div class="title">Use case: moving a satellite-image segmentation model to mixed precision</div><p>A team trains a U-Net on 512 × 512 satellite tiles on older V100 GPUs, which have fp16 tensor cores but no bf16. They wrap the forward pass in fp16 autocast and add GradScaler.</p>
+      <p>Their training loop clips gradients to a norm of 1, and at first they clip the <i>scaled</i> gradients, which are 65,536 times larger. Every step is clipped to almost nothing, and the loss stalls. Calling <code>scaler.unscale_(opt)</code> before clipping fixes it.</p>
+      <p class="mb0">They then check the speed-up properly: 1.9 times faster with NCHW, but slower than fp32 after someone’s data-loading change left the tiles channels-last. A profile shows the convolution kernels as the culprit, and one <code>.contiguous()</code> restores the speed.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -175,9 +248,9 @@ scaler.<span class="f">step</span>(opt); scaler.<span class="f">update</span>();
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> What is mixed precision training, and why keep an fp32 copy of the weights?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Running the expensive operations, matmuls and convolutions, in a 16-bit format on tensor cores, while keeping numerically sensitive operations such as softmax, normalisation and the loss in fp32, and keeping the weights, gradients and optimiser state in fp32. The fp32 master weights matter because updates are tiny relative to the weights: a bf16 weight of 1.0 given a thousand updates of 1e-4 never moved, since each result rounded back to 1.0, while fp32 accumulated them to 0.9. Measured, bf16 autocast was 1.6 times faster on a CNN and 2.8 times on a matmul-heavy MLP, at the same accuracy, with less than half the memory.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>It means running the expensive operations, matmuls and convolutions, in a 16-bit format on tensor cores. Numerically sensitive operations such as softmax, normalisation and the loss stay in fp32, and so do the weights, gradients and optimiser state.</p><p>The fp32 master weights matter because updates are tiny relative to the weights. A bf16 weight of 1.0 given a thousand updates of 1e-4 never moved, since each result rounded back to 1.0, while fp32 accumulated them to 0.9.</p><p>Measured, bf16 autocast was 1.6 times faster on a CNN and 2.8 times faster on a matmul-heavy MLP, at the same accuracy, with less than half the memory.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Why does fp16 need loss scaling and bf16 does not?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>Range. fp16 has 5 exponent bits, so anything below about 6e-8 becomes zero, and gradients of activations are often smaller than that because the loss averages over the batch: in a CNN I measured, the median activation gradient was 2e-8 and 64% of them would be zero in fp16. Loss scaling multiplies the loss by a large factor, 65,536 by default, so every gradient is shifted into range, then divides it out before the optimiser step, and GradScaler lowers the factor when something overflows. bf16 has fp32’s 8 exponent bits, so nothing underflows, only rounds. In practice the effect varies: the CNN trained fine without scaling, but a small transformer ended 0.8 bits per byte worse, so with fp16 I always use the scaler.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>Range. fp16 has 5 exponent bits, so anything below about 6e-8 becomes zero. Gradients of activations are often smaller than that, because the loss averages over the batch: in a CNN I measured, the median activation gradient was 2e-8, and 64% of them would be zero in fp16.</p><p>Loss scaling multiplies the loss by a large factor, 65,536 by default, so every gradient is shifted into range, then divides it out before the optimiser step. GradScaler lowers the factor when something overflows. bf16 has fp32’s 8 exponent bits, so nothing underflows; values only round.</p><p>In practice the effect varies: the CNN trained fine without scaling, but a small transformer ended 0.8 bits per byte worse. So with fp16 I always use the scaler.</p></div></details>
   </div></div>
 
   <div class="takeaways">

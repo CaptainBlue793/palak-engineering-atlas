@@ -31,8 +31,8 @@
   <section class="hero">
     <div class="eyebrow"><span class="pill accent">Prerequisite 8</span><span class="pill green">Prerequisites</span><span class="pill">⏱ 40 min</span></div>
     <h1>How a Request Reaches Your <span class="grad">Code</span></h1>
-    <p class="lead">When someone calls <code>GET https://api.example.com/items</code>, your handler is the last stop of a long trip. The client looks up an address, opens a connection, negotiates encryption, and sends the request to a load balancer, which passes it to a reverse proxy, which passes it to the process running your Python. Inside that process, an ASGI server parses the bytes and hands them to FastAPI, which runs middleware, finds the route, resolves dependencies, validates the input, calls your function, and turns the result back into bytes.</p>
-    <p class="lead">Each layer adds time, and each is a place where things go wrong: a timeout set too low, a header the proxy dropped, a client address that is really the load balancer's. This page walks the path, and the lab times every stage on a real FastAPI service running behind a real (if small) proxy, with and without TLS.</p>
+    <p class="lead">When someone calls <code>GET https://api.example.com/items</code>, your handler is the last stop of a long trip: DNS, a connection, encryption, a load balancer, a reverse proxy, an ASGI server and then FastAPI itself.</p>
+    <p class="lead">Each layer adds time, and each is a place where things go wrong: a timeout set too low, a header the proxy dropped, a client address that is really the load balancer's. This page walks the path one hop at a time.</p>
     <ul class="objectives">
       <li><span>Describe each hop from client to handler and what it does</span></li>
       <li><span>Explain why new connections, and TLS in particular, are expensive, and how reuse helps</span></li>
@@ -52,30 +52,123 @@
     </div>
   </div>
 
+  <div class="callout house">
+    <div class="ico">🧪</div>
+    <div class="body"><div class="title">The experiment behind this chapter</div>
+      <p>The lab times every stage of one request:</p>
+      <ul class="mb0">
+        <li><b>The service:</b> a real FastAPI service on uvicorn, on one laptop.</li>
+        <li><b>The path:</b> called directly, or through a real (if small) reverse proxy.</li>
+        <li><b>What varies:</b> with or without TLS, a new or a reused connection, and 1 item or 1,000 in the response.</li>
+        <li><b>The measurement:</b> curl's timings from outside, and a <code>Server-Timing</code> header from inside the service.</li>
+      </ul>
+    </div>
+  </div>
+
+  <p>In order, the whole trip looks like this:</p>
+  <ol>
+    <li>The client looks up an address, opens a connection and negotiates encryption.</li>
+    <li>It sends the request to a load balancer, which passes it to a reverse proxy.</li>
+    <li>The proxy passes it to the process running your Python.</li>
+    <li>Inside that process, an ASGI server parses the bytes and hands them to FastAPI.</li>
+    <li>FastAPI runs middleware, finds the route, resolves dependencies, validates the input and calls your function.</li>
+    <li>The result is turned back into bytes and travels back the same way.</li>
+  </ol>
+
   <h2>DNS and TCP, briefly</h2>
-  <p><b>DNS</b> turns <code>api.example.com</code> into an IP address. Answers are cached, by the operating system and by resolvers along the way, for as long as the record's TTL allows, so most lookups cost nothing, but a cold lookup costs at least one round trip to a resolver. Then <b>TCP</b> opens a connection with a three-way handshake, which costs one round trip before any data flows. On a laptop that is a fraction of a millisecond; between continents it is 100 ms or more.</p>
-  <p>Names can surprise you even locally. Measured on Windows, a plain <code>curl http://localhost:8041/</code> took <b>205 ms</b> to connect, while <code>127.0.0.1</code> took under a millisecond: <code>localhost</code> resolved to the IPv6 address <code>::1</code> first, nothing was listening there because uvicorn binds to IPv4 by default, and curl waited before falling back. A slow first request with a fast second is often a resolution or connection problem, not your code.</p>
+  <p>Two steps happen before any HTTP is sent: finding the server's address, and connecting to it.</p>
+  <ul>
+    <li><b>DNS</b> turns <code>api.example.com</code> into an IP address. Answers are cached, by the operating system and by resolvers along the way, for as long as the record's TTL (time to live) allows. Most lookups therefore cost nothing, but a cold lookup costs at least one round trip to a resolver.</li>
+    <li><b>TCP</b> then opens a connection with a three-way handshake, which costs one round trip before any data flows. On a laptop that is a fraction of a millisecond; between continents it is 100 ms or more.</li>
+  </ul>
+  <p>Names can surprise you even locally. Measured on Windows:</p>
+  <div class="table-wrap">
+    <table class="t cmp">
+      <thead><tr><th>Address</th><th>Time to connect</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td><code>localhost</code></td><td><span class="cx bad">205 ms</span></td><td><code>localhost</code> resolved to the IPv6 address <code>::1</code> first. Nothing was listening there, because uvicorn binds to IPv4 by default, so curl waited before falling back.</td></tr>
+        <tr><td><code>127.0.0.1</code></td><td><span class="cx good">under 1 ms</span></td><td>An IPv4 address, straight to the listening socket.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice</div><p class="mb0">A slow first request followed by a fast second one is often a name-resolution or connection problem, not your code.</p></div></div>
 
   <h2>TLS termination</h2>
-  <p>HTTPS wraps HTTP in <b>TLS</b>, which needs a <b>handshake</b> on each new connection: the client and server agree on keys, and the server proves its identity with its certificate. TLS 1.3 needs one extra round trip; TLS 1.2 needed two. The handshake also costs CPU for the key exchange and signature: measured on this laptop, over loopback with no network delay at all, it added about <b>11 ms</b> per new connection.</p>
-  <p>In most deployments, TLS is <b>terminated</b> at the edge: the load balancer or reverse proxy holds the certificate, decrypts the request and forwards plain HTTP, or a fresh internal TLS connection, to your service. Your code then sees <code>http</code>, not <code>https</code>, so the proxy reports the original scheme and client in headers (below). Terminating at the edge centralises certificates and renewal, and it means the proxy sees every request in plaintext, which is why it is one of the most sensitive components you run.</p>
+  <p>HTTPS wraps HTTP in <b>TLS</b>, which encrypts the traffic. TLS needs a <b>handshake</b> on each new connection: the client and server agree on keys, and the server proves its identity with its certificate.</p>
+  <ul>
+    <li><b>Round trips:</b> TLS 1.3 needs one extra round trip; TLS 1.2 needed two.</li>
+    <li><b>CPU:</b> the key exchange and signature cost computation too. Measured on this laptop, over loopback with no network delay at all, the handshake added about <b>11 ms</b> per new connection.</li>
+  </ul>
+  <p>In most deployments, TLS is <b>terminated</b> at the edge. The load balancer or reverse proxy holds the certificate, decrypts the request and forwards plain HTTP, or a fresh internal TLS connection, to your service.</p>
+  <p>Your code then sees <code>http</code>, not <code>https</code>, so the proxy reports the original scheme and client in headers (see the next section).</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">The trade-off of terminating at the edge</div><p class="mb0">It centralises certificates and their renewal. It also means the proxy sees every request in plaintext, which is why it is one of the most sensitive components you run.</p></div></div>
 
   <h2>Load balancers and reverse proxies</h2>
-  <p>A <b>load balancer</b> spreads requests across several copies of your service and stops sending to copies that fail health checks. A <b>reverse proxy</b>, such as nginx, Envoy, Caddy or Traefik, often in the same role, sits in front of a service and adds: TLS termination, routing by host and path, compression, request size and rate limits, buffering of slow clients so your workers are not tied up by them, and timeouts. Cloud load balancers, API gateways (<a href="35-gateways-bff.html">Chapter 35</a>) and Kubernetes ingress controllers are all variations on the same idea.</p>
-  <p>Because the proxy opens its own connection to your service, the TCP peer your service sees is the proxy, not the user. Proxies pass the original details in headers: <code>X-Forwarded-For</code> (the client's IP), <code>X-Forwarded-Proto</code> (http or https) and <code>X-Forwarded-Host</code>, or the standard <code>Forwarded</code> header. Only trust these from your own proxy, since any client can send them: uvicorn reads them only when started with <code>--proxy-headers</code> and only from the addresses in <code>--forwarded-allow-ips</code>. Get this wrong and rate limits, audit logs and IP allowlists all act on an address the attacker chose.</p>
+  <p>A <b>load balancer</b> spreads requests across several copies of your service, and stops sending to copies that fail health checks.</p>
+  <p>A <b>reverse proxy</b>, such as nginx, Envoy, Caddy or Traefik, sits in front of a service, often in the same role. It adds:</p>
+  <ul>
+    <li>TLS termination;</li>
+    <li>routing by host and path;</li>
+    <li>compression;</li>
+    <li>request size and rate limits;</li>
+    <li>buffering of slow clients, so your workers are not tied up by them;</li>
+    <li>timeouts.</li>
+  </ul>
+  <p>Cloud load balancers, API gateways (<a href="35-gateways-bff.html">Chapter 35</a>) and Kubernetes ingress controllers are all variations on the same idea.</p>
+  <h3>Forwarded headers</h3>
+  <p>The proxy opens its own connection to your service, so the TCP peer your service sees is the proxy, not the user. Proxies pass the original details in headers:</p>
+  <div class="table-wrap">
+    <table class="t cmp">
+      <thead><tr><th>Header</th><th>Carries</th></tr></thead>
+      <tbody>
+        <tr><td><code>X-Forwarded-For</code></td><td>The client's IP address</td></tr>
+        <tr><td><code>X-Forwarded-Proto</code></td><td>The original scheme, http or https</td></tr>
+        <tr><td><code>X-Forwarded-Host</code></td><td>The original host name</td></tr>
+        <tr><td><code>Forwarded</code></td><td>The standard header that carries the same details</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">Only trust them from your own proxy</div>
+    <p>Any client can send these headers. uvicorn reads them only when started with <code>--proxy-headers</code>, and only from the addresses in <code>--forwarded-allow-ips</code>.</p>
+    <p class="mb0">Get this wrong and rate limits, audit logs and IP allowlists all act on an address the attacker chose.</p>
+  </div></div>
 <pre class="code"><span class="c"># the service behind a proxy at 10.0.0.5: trust its forwarded headers, nobody else's</span>
 uvicorn app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips 10.0.0.5</pre>
 
   <h2>ASGI servers and workers</h2>
-  <p>FastAPI does not read sockets itself. An <b>ASGI server</b>, usually uvicorn (Hypercorn and Granian are alternatives), accepts connections, parses HTTP, and calls your application as an ASGI callable: <code>await app(scope, receive, send)</code>, where <code>scope</code> describes the request (method, path, headers, client), <code>receive</code> yields the body and <code>send</code> writes the response. That interface is all the lab's timing wrapper needed: it is a few lines of ASGI that stamps the time on entry and adds a header when the response starts.</p>
-  <p>One uvicorn process runs one event loop on one CPU core. To use more cores, run several <b>worker processes</b>: <code>uvicorn app:app --workers 4</code>, or Gunicorn managing uvicorn workers, or, common in containers, one process per container and more containers. Workers share nothing in memory, so anything that must be shared, such as sessions, caches and rate-limit counters, belongs in a database or Redis (<a href="18-caching.html">Chapter 18</a>).</p>
+  <p>FastAPI does not read sockets itself. An <b>ASGI server</b> (ASGI is the Asynchronous Server Gateway Interface) does that work: usually uvicorn, with Hypercorn and Granian as alternatives. It accepts connections, parses HTTP, and calls your application as an ASGI callable:</p>
+  <pre class="code"><span class="k">await</span> <span class="f">app</span>(scope, receive, send)</pre>
+  <ul>
+    <li><code>scope</code> describes the request: method, path, headers, client.</li>
+    <li><code>receive</code> yields the body.</li>
+    <li><code>send</code> writes the response.</li>
+  </ul>
+  <p>That interface is all the lab's timing wrapper needed: a few lines of ASGI that stamp the time on entry and add a header when the response starts.</p>
+  <h3>Workers</h3>
+  <p>One uvicorn process runs one event loop on one CPU core. To use more cores, run several <b>worker processes</b>, in one of three ways:</p>
+  <ul>
+    <li><code>uvicorn app:app --workers 4</code>;</li>
+    <li>Gunicorn managing uvicorn workers;</li>
+    <li>common in containers: one process per container, and more containers.</li>
+  </ul>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The rule: workers share nothing</div><p class="mb0">Worker processes share nothing in memory. Anything that must be shared, such as sessions, caches and rate-limit counters, belongs in a database or Redis (<a href="18-caching.html">Chapter 18</a>).</p></div></div>
 
   <h2>The framework stack</h2>
-  <p>Inside the application, a request passes through middleware (outermost first: added last runs first), then routing, which matches the path and method, then dependency resolution and request validation, then your handler, then response-model validation and JSON serialisation, and back out through the middleware. The lab's service reports the first four stages to the client in a <code>Server-Timing</code> header, which browsers show in the network tab's timing view:</p>
+  <p>Inside the application, a request passes through a fixed sequence of stages:</p>
+  <ol>
+    <li><b>Middleware</b>, outermost first (the middleware added last runs first).</li>
+    <li><b>Routing</b>, which matches the path and method.</li>
+    <li><b>Dependency resolution</b> and <b>request validation</b>.</li>
+    <li><b>Your handler.</b></li>
+    <li><b>Response-model validation</b> and <b>JSON serialisation</b>.</li>
+    <li>Back out through the middleware.</li>
+  </ol>
+  <p>The lab's service reports the first four stages to the client in a <code>Server-Timing</code> header, which browsers show in the network tab's timing view:</p>
 <pre class="code">server-timing: routing;dur=0.378, deps;dur=0.392, handler;dur=0.003, serialise;dur=0.440</pre>
 
   <h2>Simulator: one request, every stage</h2>
-  <p>Each combination was measured with curl against a real FastAPI service, either directly or through a reverse proxy, with or without TLS, on a new or a reused connection, returning 1 item or 1,000. The stages inside the service come from its <code>Server-Timing</code> header. Everything ran on one laptop, so the network itself is free; use <b>network distance</b> to add a modelled round-trip time to each step that waits on the network.</p>
+  <p>Each combination was measured with curl against a real FastAPI service, either directly or through a reverse proxy, with or without TLS, on a new or a reused connection, returning 1 item or 1,000. The stages inside the service come from its <code>Server-Timing</code> header.</p>
+  <p>Everything ran on one laptop, so the network itself is free. Use <b>network distance</b> to add a modelled round-trip time to each step that waits on the network.</p>
 
   <div class="panel">
     <div class="panel-head"><div class="dots"><i></i><i></i><i></i></div><span class="p-title">Request waterfall</span><span class="p-tag">Measured + model</span></div>
@@ -102,10 +195,12 @@ uvicorn app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips
   <p><b>Things to try.</b></p>
   <ul>
     <li>Start with the defaults, a new HTTPS connection: the TLS handshake is most of the time, and FastAPI's part is about a millisecond. Switch to a <b>reused</b> connection: the handshake disappears entirely.</li>
-    <li>Set the distance to <b>another continent</b>, new connection: three round trips before the first byte. Reuse the connection and it is one. This is why clients should keep connections open and why APIs put servers close to users.</li>
+    <li>Set the distance to <b>another continent</b>, with a new connection: three round trips before the first byte. Reuse the connection and it is one. This is why clients should keep connections open, and why APIs put servers close to users.</li>
     <li>Add the <b>proxy</b>. It adds a couple of milliseconds here, because it is written in Python; the larger point is the hop itself, with its own connection pool and timeouts.</li>
-    <li>Ask for <b>1,000 items</b>: serialisation grows, and at a distance, the 70 KB download needs extra round trips while TCP's window grows. Pagination (<a href="08-pagination-filtering.html">Chapter 8</a>) and compression both help.</li>
+    <li>Ask for <b>1,000 items</b>: serialisation grows. At a distance, the 70 KB download also needs extra round trips while TCP's window grows. Pagination (<a href="08-pagination-filtering.html">Chapter 8</a>) and compression both help.</li>
   </ul>
+
+  <p>The table sums up each layer: what it is usually built with, what it adds, and how it commonly fails.</p>
 
   <div class="table-wrap">
     <table class="t cmp">
@@ -134,7 +229,11 @@ uvicorn app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips
 
   <div class="callout usecase">
     <div class="ico">🩸</div>
-    <div class="body"><div class="title">Use case: Cloudbleed, 2017</div><p>In February 2017, Tavis Ormandy of Google's Project Zero noticed corrupted web pages coming through Cloudflare, which acts as a reverse proxy for millions of websites: they contained fragments of other people's requests, including cookies, authentication tokens and private messages. The cause was a bug in an HTML parser that Cloudflare's edge servers ran on some responses to rewrite them on the fly: in certain malformed pages, a pointer check ran past the end of a buffer, and the proxy copied whatever was next in its memory into the response. Because Cloudflare terminated TLS for all of those sites, that memory held other customers' traffic in plaintext. At its peak about 1 in every 3.3 million requests leaked, and some leaked pages had been cached by search engines, which Cloudflare then worked with to purge. The fix was quick; the lesson lasts. The proxy layer is shared infrastructure that sees everything, so its bugs are everyone's bugs, and every feature you turn on at that layer runs on every request.</p></div>
+    <div class="body"><div class="title">Use case: Cloudbleed, 2017</div>
+      <p>In February 2017, Tavis Ormandy of Google's Project Zero noticed corrupted web pages coming through Cloudflare, which acts as a reverse proxy for millions of websites. The pages contained fragments of other people's requests, including cookies, authentication tokens and private messages.</p>
+      <p>The cause was a bug in an HTML parser that Cloudflare's edge servers ran on some responses, to rewrite them on the fly. On certain malformed pages, a pointer check ran past the end of a buffer, and the proxy copied whatever was next in its memory into the response. Because Cloudflare terminated TLS for all of those sites, that memory held other customers' traffic in plaintext.</p>
+      <p>At its peak, about 1 in every 3.3 million requests leaked. Some leaked pages had been cached by search engines, and Cloudflare worked with them to purge the copies.</p>
+      <p>The fix was quick; the lesson lasts. The proxy layer is shared infrastructure that sees everything, so its bugs are everyone's bugs, and every feature you turn on at that layer runs on every request.</p></div>
   </div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
@@ -149,9 +248,9 @@ uvicorn app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> What happens between a user's browser sending a request and your FastAPI handler running?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>The browser resolves the domain name with DNS, opens a TCP connection and does a TLS handshake, unless it can reuse an existing connection. The request reaches a load balancer, which picks a healthy instance of the service, usually through a reverse proxy that terminates TLS, applies limits and routing, and adds forwarded headers with the client's real address and scheme. The proxy forwards the request to uvicorn, the ASGI server, which parses the HTTP and calls the FastAPI app. FastAPI runs the middleware, matches the route, resolves dependencies and validates the input against the models, and only then calls the handler. The return value is validated against the response model, serialised to JSON, and travels back the same way.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>The browser resolves the domain name with DNS, opens a TCP connection and does a TLS handshake, unless it can reuse an existing connection. The request reaches a load balancer, which picks a healthy instance of the service, usually through a reverse proxy. The proxy terminates TLS, applies limits and routing, and adds forwarded headers with the client's real address and scheme.</p><p>The proxy forwards the request to uvicorn, the ASGI server, which parses the HTTP and calls the FastAPI app. FastAPI runs the middleware, matches the route, resolves dependencies and validates the input against the models, and only then calls the handler.</p><p>The return value is validated against the response model, serialised to JSON, and travels back the same way.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> Your service's p99 latency is 400 ms, but your traces show the handler takes 20 ms. Where would you look?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>The other 380 ms is outside the handler, so I would measure each layer separately. First, compare the latency the load balancer or proxy records with what the app records: a big gap means queueing before the app, such as all workers busy, a blocked event loop, or the proxy's own connection limits. Within the app, middleware, dependency resolution, validation and serialisation of large responses all happen outside the handler; a Server-Timing header or tracing spans around those show it. On the client side, look at whether connections are reused: new TLS connections from distant clients cost several round trips each, and large responses need several more while TCP's window grows. Then fix the biggest piece: more workers or unblocking the loop for queueing, keep-alive and connection pooling for handshakes, pagination and compression for large bodies, and servers or a CDN closer to users for distance.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>The other 380 ms is outside the handler, so I would measure each layer separately. First, compare the latency the load balancer or proxy records with what the app records. A big gap means queueing before the app: all workers busy, a blocked event loop, or the proxy's own connection limits.</p><p>Within the app, middleware, dependency resolution, validation and serialisation of large responses all happen outside the handler; a Server-Timing header or tracing spans around them show it. On the client side, check whether connections are reused. New TLS connections from distant clients cost several round trips each, and large responses need several more while TCP's window grows.</p><p>Then fix the biggest piece: more workers or an unblocked loop for queueing, keep-alive and connection pooling for handshakes, pagination and compression for large bodies, and servers or a CDN closer to users for distance.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->

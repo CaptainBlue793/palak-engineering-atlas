@@ -29,7 +29,7 @@
     <div class="eyebrow"><span class="pill accent">Chapter 29</span><span class="pill">Advanced</span><span class="pill">⏱ 50 min</span></div>
     <h1>Event Loops &amp; <span class="grad">io_uring</span></h1>
     <p class="lead"><a href="28-io-multiplexing-epoll.html">Chapter 28</a> gave one thread the ability to watch thousands of sockets. The program built on top of that is an <b>event loop</b>: wait for something to be ready, run the small piece of code that deals with it, go back to waiting. Node.js, nginx, Redis, browsers and every <code>async</code>/<code>await</code> runtime are this loop.</p>
-    <p class="lead">It buys enormous concurrency from a single thread, at the price of one iron rule, which is that no piece of code may hold the thread for long. This chapter builds the loop, shows what breaking the rule does, and then looks at <b>io_uring</b>, the newer Linux interface that changes the question from "what is ready?" to "what has finished?".</p>
+    <p class="lead">It buys enormous concurrency from a single thread, at the price of one iron rule: no piece of code may hold the thread for long. This chapter builds the loop, shows what breaking the rule does, and then looks at <b>io_uring</b>, the newer Linux interface that changes the question from "what is ready?" to "what has finished?".</p>
     <ul class="objectives">
       <li>Describe the reactor loop and how handlers, timers and state fit into it</li>
       <li>Explain what async/await compiles to, and how it differs from a thread</li>
@@ -70,10 +70,15 @@
         <span class="f">run_expired_timers</span>();
     }
 }</pre>
-  <p>Everything happens in turn on one thread. Two consequences follow, one welcome and one not. Handlers never run at the same time, so they can share data with <b>no locks</b> and none of the races of <a href="17-race-conditions.html">Chapter 17</a>. And while one handler is running, nothing else is: the loop is only as responsive as its slowest handler.</p>
+  <p>Everything happens in turn on one thread. Two consequences follow, one welcome and one not:</p>
+  <ul>
+    <li><b>Welcome:</b> handlers never run at the same time, so they can share data with <b>no locks</b> and none of the races of <a href="17-race-conditions.html">Chapter 17</a>.</li>
+    <li><b>Unwelcome:</b> while one handler is running, nothing else is. The loop is only as responsive as its slowest handler.</li>
+  </ul>
 
   <h2>Where does the state go? Callbacks and async/await</h2>
-  <p>A thread serving one connection keeps its place in local variables: it calls <code>read()</code>, sleeps, and wakes up on the next line with its stack intact. A handler in an event loop can't do that. When there is nothing more to read it has to <i>return</i> to the loop, and its stack frame is gone. Whatever it needs to remember must be saved in an object on the heap, and the handler becomes a <b>state machine</b> that picks up where it left off.</p>
+  <p>A thread serving one connection keeps its place in local variables: it calls <code>read()</code>, sleeps, and wakes up on the next line with its stack intact.</p>
+  <p>A handler in an event loop can't do that. When there is nothing more to read it has to <i>return</i> to the loop, and its stack frame is gone. Whatever it needs to remember must be saved in an object on the heap. The handler becomes a <b>state machine</b> that picks up where it left off.</p>
 <pre class="code"><span class="k">enum</span> <span class="t">phase</span> { <span class="m">READING</span>, <span class="m">WRITING</span> };
 <span class="k">struct</span> <span class="t">conn</span> { <span class="t">int</span> fd; <span class="k">enum</span> <span class="t">phase</span> phase; <span class="t">char</span> buf[<span class="m">4096</span>]; <span class="t">size_t</span> have, sent; };
 
@@ -94,7 +99,12 @@
         <span class="k">if</span> (c-&gt;sent == c-&gt;have) <span class="f">conn_close</span>(c);
     }
 }</pre>
-  <p>Writing every piece of logic inside out like this is tedious and error-prone. The first relief was callbacks ("when the read finishes, call this function"), which nest badly. The second was promises and futures, objects standing for a result that isn't there yet. The third, now nearly universal, is <b>async/await</b>, which lets you write the sequential version and has the compiler produce the state machine:</p>
+  <p>Writing every piece of logic inside out like this is tedious and error-prone. Three forms of relief came in turn:</p>
+  <ol>
+    <li><b>Callbacks</b> ("when the read finishes, call this function"), which nest badly.</li>
+    <li><b>Promises and futures</b>, objects standing for a result that isn't there yet.</li>
+    <li><b>async/await</b>, now nearly universal. You write the sequential version, and the compiler produces the state machine:</li>
+  </ol>
 <pre class="code"><span class="c">// What you write (Rust-like pseudocode):</span>
 async fn handle(conn) {
     let request = conn.read_request().await;     <span class="c">// may pause here ...</span>
@@ -118,13 +128,20 @@ async fn handle(conn) {
   </div>
 
   <h2>Don't block the loop</h2>
-  <p>The second-to-last row is the rule that governs everything written for an event loop. Tasks are scheduled <b>cooperatively</b>: each runs until it awaits or returns. There is no timer interrupt to rescue the others. If one handler spends 200 ms without yielding, every one of the other ten thousand connections waits 200 ms. The usual culprits:</p>
+  <p>The table's "slow or blocking step" row is the rule that governs everything written for an event loop. Tasks are scheduled <b>cooperatively</b>: each runs until it awaits or returns, and no timer interrupt rescues the others.</p>
+  <p>If one handler spends 200 ms without yielding, every one of the other ten thousand connections waits 200 ms. The usual culprits:</p>
   <ul>
     <li><b>Blocking system calls:</b> reading a file, a synchronous DNS lookup, a blocking database driver, <code>sleep</code>.</li>
     <li><b>CPU work:</b> parsing a huge JSON document, compressing, hashing a password, resizing an image, a regular expression with catastrophic backtracking.</li>
     <li><b>Waiting for a lock</b> that some other thread holds.</li>
   </ul>
-  <p>There are three ways out. <b>Offload</b> the work to a thread pool and have its completion posted back to the loop as an event; this is what libuv does for file I/O and what <code>spawn_blocking</code> and similar calls are for. <b>Chunk</b> long computations and yield to the loop between pieces. Or run <b>several loops</b>, one per core, so that one stall affects only a fraction of the connections.</p>
+  <div class="callout tip"><div class="ico">🔧</div><div class="body"><div class="title">The fix: three ways out</div>
+    <ul class="mb0">
+      <li><b>Offload</b> the work to a thread pool and have its completion posted back to the loop as an event. This is what libuv does for file I/O, and what <code>spawn_blocking</code> and similar calls are for.</li>
+      <li><b>Chunk</b> long computations and yield to the loop between pieces.</li>
+      <li><b>Run several loops</b>, one per core, so that one stall affects only a fraction of the connections.</li>
+    </ul>
+  </div></div>
 
   <h2>Block a loop</h2>
   <p>One event loop for one second. Five hundred small requests arrive, one every 2 ms, each needing 0.2 ms. Four times in that second a heavy request arrives too. Choose how heavy it is and how the server deals with it, and watch what happens to everybody else.</p>
@@ -147,15 +164,27 @@ async fn handle(conn) {
     <div class="panel-foot">A model: events are handled strictly in arrival order; a chunked task goes to the back of the queue after each 5 ms piece; the thread pool always has a free thread, and handing over and collecting the result cost the loop 0.05 ms each. Each bar is the worst latency among requests arriving in that 10 ms. Bar heights share one scale across all the settings so you can compare them.</div>
   </div>
 
-  <p>Things to notice. A 5 ms task on the loop barely shows. A 200 ms task turns the loop red for three quarters of the second: the median small request, which needs 0.2 ms, takes about 90 ms, because most of them arrive while the loop is busy. Chunking caps the damage at about one chunk, 5 ms, at the price of the heavy task itself taking longer to finish. Handing it to a pool leaves the small requests untouched, and the heavy task takes exactly as long as before: its cost hasn't gone away, it has moved to a thread where it holds nobody up.</p>
+  <p>Things to notice:</p>
+  <ul>
+    <li><b>5 ms on the loop:</b> barely shows.</li>
+    <li><b>200 ms on the loop:</b> the loop is red for three quarters of the second. The median small request, which needs 0.2 ms, takes about 90 ms, because most of them arrive while the loop is busy.</li>
+    <li><b>Chunked:</b> the damage is capped at about one chunk, 5 ms, at the price of the heavy task itself taking longer to finish.</li>
+    <li><b>Thread pool:</b> the small requests are untouched, and the heavy task takes exactly as long as before. Its cost hasn't gone away; it has moved to a thread where it holds nobody up.</li>
+  </ul>
 
   <div class="callout usecase">
     <div class="ico">☁️</div>
-    <div class="body"><div class="title">One regular expression, every core, 27 minutes</div><p>On 2 July 2019 Cloudflare deployed a new rule to its web application firewall, the component that inspects every HTTP request passing through its network. The rule contained a regular expression which, for certain inputs, made the matching engine backtrack through an enormous number of possibilities. The firewall runs inside the same event-driven worker processes that serve the traffic. Within seconds of the rule going live worldwide, each worker that received a request was stuck evaluating the expression, its event loop unable to return to <code>epoll_wait</code>, and every CPU core that handled web traffic sat at 100%. Requests that were perfectly ordinary queued behind the stuck ones and failed. Cloudflare's traffic fell by about 80% for 27 minutes, until the rule was withdrawn. Nothing blocked in the system-call sense; the handlers were simply computing. On an event loop that is the same thing. The fixes included switching to a regular-expression engine that guarantees running time proportional to its input, and CPU limits for rules: both ways of making sure no single handler can hold the loop.</p></div>
+    <div class="body"><div class="title">One regular expression, every core, 27 minutes</div><p>On 2 July 2019 Cloudflare deployed a new rule to its web application firewall, the component that inspects every HTTP request passing through its network. The rule contained a regular expression which, for certain inputs, made the matching engine backtrack through an enormous number of possibilities.</p>
+<p>The firewall runs inside the same event-driven worker processes that serve the traffic. Within seconds of the rule going live worldwide, each worker that received a request was stuck evaluating the expression, its event loop unable to return to <code>epoll_wait</code>, and every CPU core that handled web traffic sat at 100%. Requests that were perfectly ordinary queued behind the stuck ones and failed. Cloudflare's traffic fell by about 80% for 27 minutes, until the rule was withdrawn.</p>
+<p class="mb0">Nothing blocked in the system-call sense; the handlers were simply computing. On an event loop that is the same thing. The fixes included switching to a regular-expression engine that guarantees running time proportional to its input, and CPU limits for rules: both ways of making sure no single handler can hold the loop.</p></div>
   </div>
 
   <h2>io_uring: ask for the work, not for readiness</h2>
-  <p>The readiness model has two limits. It doesn't cover disk files, which are always "ready" and then block (<a href="28-io-multiplexing-epoll.html">Chapter 28</a>). And every operation still costs a system call: wait, then one <code>read</code> or <code>write</code> per ready descriptor. At a million operations a second, crossing into the kernel is the main expense.</p>
+  <p>The readiness model has two limits:</p>
+  <ul>
+    <li><b>Disk files.</b> It doesn't cover them, because they are always "ready" and then block (<a href="28-io-multiplexing-epoll.html">Chapter 28</a>).</li>
+    <li><b>System calls.</b> Every operation still costs one: wait, then one <code>read</code> or <code>write</code> per ready descriptor. At a million operations a second, crossing into the kernel is the main expense.</li>
+  </ul>
   <p><b>io_uring</b>, added to Linux in 2019, replaces "tell me when I can try" with "do this for me and tell me when it is done". The program and the kernel share two ring buffers, mapped into both address spaces:</p>
   <ul>
     <li>the <b>submission queue</b>: the program writes entries describing operations: read this file at this offset into this buffer, accept on this socket, send these bytes;</li>
@@ -186,7 +215,7 @@ async fn handle(conn) {
 <span class="k">struct</span> <span class="t">request</span> *done = <span class="f">io_uring_cqe_get_data</span>(cqe);
 <span class="t">int</span> result = cqe-&gt;res;                                    <span class="c">/* bytes transferred, or a negative errno */</span>
 <span class="f">io_uring_cqe_seen</span>(&amp;ring, cqe);</pre>
-  <p>This is the <b>proactor</b> pattern, or completion-based I/O. Windows has had it for decades as I/O completion ports.</p>
+  <p>This is the <b>proactor</b> pattern, or completion-based I/O. Windows has had it for decades as I/O completion ports. The table compares it with the reactor model of epoll:</p>
   <div class="table-wrap">
     <table class="t cmp">
       <thead><tr><th></th><th>Reactor (epoll, kqueue)</th><th>Proactor (io_uring, Windows IOCP)</th></tr></thead>
@@ -200,7 +229,9 @@ async fn handle(conn) {
       </tbody>
     </table>
   </div>
-  <p>io_uring is used by newer storage engines and network servers, and by runtimes built around it. It is also a large new surface inside the kernel. Google reported in 2023 that most of the kernel exploits submitted to its bug-bounty programme in the previous year had targeted io_uring, and restricted it on its own systems; some container setups block it by default. For most services epoll is still the right default, and io_uring is what you reach for when measurement shows that system calls or disk I/O are the limit.</p>
+  <p>io_uring is used by newer storage engines and network servers, and by runtimes built around it.</p>
+  <div class="callout warn"><div class="ico">⚠️</div><div class="body"><div class="title">A large new attack surface</div><p class="mb0">io_uring is a lot of new code inside the kernel. Google reported in 2023 that most of the kernel exploits submitted to its bug-bounty programme in the previous year had targeted io_uring, and restricted it on its own systems. Some container setups block it by default.</p></div></div>
+  <div class="callout tip"><div class="ico">💡</div><div class="body"><div class="title">In practice: epoll first</div><p class="mb0">For most services epoll is still the right default. io_uring is what you reach for when measurement shows that system calls or disk I/O are the limit.</p></div></div>
 
   <div class="callout danger"><div class="ico">⚠️</div><div class="body"><div class="title">Common mistakes</div>
     <ul class="mb0">
@@ -214,9 +245,13 @@ async fn handle(conn) {
 
   <div class="callout interview"><div class="ico">🎤</div><div class="body"><div class="title">Interview drill</div>
     <p class="small" style="margin:10px 0 0"><b>Explain it simply:</b> How does a single-threaded server such as Node.js or Redis handle thousands of connections?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>With an event loop over non-blocking sockets. All connections are registered with the kernel's readiness mechanism, epoll on Linux. The single thread calls <code>epoll_wait</code>, which sleeps until some sockets are ready, then runs a short handler for each one: read what has arrived, do a little work, write what can be written, and return. No handler ever waits for I/O; if a socket isn't ready, the handler saves its state and goes back to the loop. Because connections spend nearly all their time idle or waiting on the network, one thread can interleave thousands of them, with no stack per connection and no locks, since only one handler runs at a time. The condition is that every handler is quick. Anything slow, such as a blocking call or heavy computation, has to be moved to a thread pool or broken up, because while it runs nothing else does.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>With an event loop over non-blocking sockets. All connections are registered with the kernel's readiness mechanism, epoll on Linux. The single thread calls <code>epoll_wait</code>, which sleeps until some sockets are ready, then runs a short handler for each one: read what has arrived, do a little work, write what can be written, and return.</p>
+<p>No handler ever waits for I/O; if a socket isn't ready, the handler saves its state and goes back to the loop. Because connections spend nearly all their time idle or waiting on the network, one thread can interleave thousands of them, with no stack per connection and no locks, since only one handler runs at a time.</p>
+<p>The condition is that every handler is quick. Anything slow, such as a blocking call or heavy computation, has to be moved to a thread pool or broken up, because while it runs nothing else does.</p></div></details>
     <p class="small" style="margin:10px 0 0"><b>Deeper:</b> How does io_uring differ from epoll, and when would you choose it?</p>
-    <details class="ans"><summary>How a strong answer sounds</summary><div>epoll is readiness-based: it tells you a descriptor can be read or written, and you then make the system call yourself. io_uring is completion-based: you describe the operation, the kernel carries it out, and you are told the result. Its interface is two ring buffers shared between user space and the kernel, a submission queue you fill with requests and a completion queue the kernel fills with results, so many operations can be submitted and reaped with one system call, or with none in polling mode. Two things follow. It handles regular files asynchronously, which epoll can't, because files always look ready and then block. And it cuts system-call overhead for high-rate network I/O. I'd choose it for storage-heavy systems such as databases and object stores, or for servers where profiling shows time going to system-call entry and exit. I'd stay with epoll when portability matters, when the workload is ordinary network serving, or where io_uring is restricted for security reasons, since it has been a frequent source of kernel vulnerabilities.</div></details>
+    <details class="ans"><summary>How a strong answer sounds</summary><div><p>epoll is readiness-based: it tells you a descriptor can be read or written, and you then make the system call yourself. io_uring is completion-based: you describe the operation, the kernel carries it out, and you are told the result. Its interface is two ring buffers shared between user space and the kernel, a submission queue you fill with requests and a completion queue the kernel fills with results, so many operations can be submitted and reaped with one system call, or with none in polling mode.</p>
+<p>Two things follow. It handles regular files asynchronously, which epoll can't, because files always look ready and then block. And it cuts system-call overhead for high-rate network I/O.</p>
+<p>I'd choose it for storage-heavy systems such as databases and object stores, or for servers where profiling shows time going to system-call entry and exit. I'd stay with epoll when portability matters, when the workload is ordinary network serving, or where io_uring is restricted for security reasons, since it has been a frequent source of kernel vulnerabilities.</p></div></details>
   </div></div>
 
   <!-- xref:start (generated by tools/crosslinks.cjs from tools/crosslinks-map.cjs; do not edit by hand) -->
